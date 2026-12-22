@@ -1405,6 +1405,40 @@ static void audioTests(void) {
         NSDictionary *plan = rbPlaybackPlan(rbm_root());
         return playDialogue(plan).gain == 0.5 && stackVolume(plan[@"master"]) == 0.8;
     });
+    test("a mute during playback rebuilds the stream once, for shown mixes only", ^BOOL{
+        BOOL (^moved)(void) = ^BOOL {
+            BOOL changed = CMTimeCompare(host.playheadTime, CMTimeMake(3000, 600)) != 0;
+            host.playheadTime = CMTimeMake(3000, 600);
+            return changed;
+        };
+        project(YES); host.playheadTime = CMTimeMake(3000, 600);
+        rbg_muteLook(NO); // the poll's baseline
+        FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+        host.isPlaying = YES;
+        // Final Cut's own Disable command (V) does not pass through the mixer.
+        if (![host actionToggleEnabled:@[clip] error:nil]) return FAILED;
+        rbg_muteLook(YES);
+        if (!moved()) return FAILED;
+        rbg_muteLook(YES);
+        if (moved()) return FAILED;
+        if (!rbx_setMuted(@"dialogue", NO)) return FAILED;
+        rbg_muteLook(YES);
+        if (!moved()) return FAILED;
+        // Stopped: the next play builds a new stream.
+        host.isPlaying = NO;
+        if (!rbx_setMuted(@"dialogue", YES)) return FAILED;
+        rbg_muteLook(YES);
+        if (moved()) return FAILED;
+        // Another project, or Hide, is not a mute change.
+        project(YES); host.playheadTime = CMTimeMake(3000, 600); host.isPlaying = YES;
+        rbg_muteLook(YES);
+        if (moved()) return FAILED;
+        if (!rbx_setMuted(@"dialogue", YES)) return FAILED;
+        rbg_muteLook(NO); host.isPlaying = NO; doHideUser();
+        host.playheadTime = CMTimeMake(3000, 600); host.isPlaying = YES;
+        rbg_muteLook(YES);
+        return !moved();
+    });
     test("deferred saving marks the edited stack after switching projects", ^BOOL{
         project(YES); host.isPlaying = YES;
         FixtureStack *edited = dialogue();

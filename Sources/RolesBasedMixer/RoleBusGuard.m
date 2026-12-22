@@ -315,9 +315,47 @@ static void rbg_sanitizeMixes(id root) {
     static long lastGen = -1; static __weak id lastRoot; if (lastGen == gRBGen && lastRoot == root) return; lastGen = gRBGen; lastRoot = root;
     @try { for (NSDictionary *c in findBusClips(root)) { id st = msg0(c[@"clip"], "localAudioEffects"); if (st) rb_sanitizeStack(st, [NSString stringWithFormat:@"mix clip %@", busKeyOfClip(c[@"clip"])]); } } @catch (id e) {}
 }
-static void rbg_pollMixes(void) { id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
+// Mute is Disable on the mix clip. Final Cut does not rebuild a playing stream
+// for that, so without this the change is only heard after stopping and playing
+// again. Compare the disabled mixes after every project edit (M, Disable, undo,
+// redo, hardware) and rebuild when they changed. A different number of mixes is
+// Show or Hide, which keeps what is heard.
+static BOOL gRBNBusy; // RoleBusNative.m
+static NSString *gMuteProject;
+static NSUInteger gMuteCount;
+static NSSet *gMuteClips;
+static BOOL gMutePending;
+static void rbg_muteLook(BOOL edit) {
+    id root = gEnabled ? rbm_root() : nil;
+    NSString *project = root ? seqKeyOf(root) : nil;
+    NSArray *mixes = project ? findBusClips(root) : nil;
+    if (!mixes) { gMuteProject = nil; gMuteClips = nil; return; }
+    NSMutableSet *off = [NSMutableSet set];
+    for (NSDictionary *mix in mixes) {
+        NSString *uid = busKeyOfClip(mix[@"clip"]);
+        if (uid && !clipOn(mix[@"clip"])) [off addObject:uid];
+    }
+    BOOL changed = [project isEqual:gMuteProject] && mixes.count == gMuteCount && ![off isEqual:gMuteClips];
+    gMuteProject = project; gMuteCount = mixes.count; gMuteClips = off;
+    if (!edit || !changed) return;
+    gRBGen++;
+    rbRefreshLiveMix();
+    if (rbm_rebuild()) rb_log(@"mute: changed during playback, stream rebuilt");
+}
+static void rbg_muteSoon(void) {
+    if (gMutePending || !gEnabled) return;
+    gMutePending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gMutePending = NO;
+        if (gOwnEdit || gEnforcing || gRBNBusy) return;
+        @try { rbg_muteLook(YES); } @catch (id e) { rb_log(@"mute check exception %@", e); }
+    });
+}
+static void rbg_pollMixes(void) { if (!gOwnEdit && !gEnforcing && !gMutePending) rbg_muteLook(NO); id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
 static void rbg_installObservers(void) {
-    [[NSNotificationCenter defaultCenter] addObserverForName:NSUndoManagerDidCloseUndoGroupNotification object:nil queue:nil usingBlock:^(NSNotification *n) { if (rbIsProjectUndo(n)) rbg_scheduleEnforce(); }];   // not on undo/redo: user undo must be able to walk back
+    [[NSNotificationCenter defaultCenter] addObserverForName:NSUndoManagerDidCloseUndoGroupNotification object:nil queue:nil usingBlock:^(NSNotification *n) { if (rbIsProjectUndo(n)) { rbg_scheduleEnforce(); rbg_muteSoon(); } }];   // not on undo/redo: user undo must be able to walk back
+    for (NSString *name in @[NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification])
+        [[NSNotificationCenter defaultCenter] addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) { if (rbIsProjectUndo(n)) rbg_muteSoon(); }];
 }
 
 // ---- mix clips cannot be deleted by the user; only Hide removes them ----
