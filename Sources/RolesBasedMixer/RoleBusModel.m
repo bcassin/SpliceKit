@@ -358,14 +358,21 @@ static BOOL rbm_restore(id root, NSString *uuid, id snapObj) {
 // Playback does not read a plugin-owned stack live. Seeking to the current time (+0.05 s) rebuilds the root stream in
 // ~0.06 s while playing (proven 2026-11-16). Stopped: the next play builds a fresh stream, nothing to do.
 static BOOL gRBSkipRebuild;          // v604: set while committing a parameter-only effect change (the running AU already has it)
+static BOOL gRBRebuildLater;         // one rebuild waits for the current undo or redo to finish
 static BOOL rbm_rebuild(void) {
     if (gRBSkipRebuild) return NO;
     id tl = activeTimeline(); if (!tl) return NO;
     if (!bool0(tl, "isPlaying")) return NO;
     // Moving the playhead while Final Cut is still inside an undo or redo stops playback, so the rebuild waits until that is over.
+    // Further requests during the same undo join the waiting one.
     NSUndoManager *um = seqUndoManager();
     if (um.isUndoing || um.isRedoing) {
-        dispatch_async(dispatch_get_main_queue(), ^{ @try { rbm_rebuild(); } @catch (id e) { rb_log(@"rebuild after undo exception %@", e); } });
+        if (gRBRebuildLater) return YES;
+        gRBRebuildLater = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gRBRebuildLater = NO;
+            @try { rbm_rebuild(); } @catch (id e) { rb_log(@"rebuild after undo exception %@", e); }
+        });
         return YES;
     }
     CMTime now = ((CMTime(*)(id,SEL))objc_msgSend)(tl, SEL_("playheadTime"));
