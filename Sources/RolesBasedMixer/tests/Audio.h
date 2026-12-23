@@ -1405,6 +1405,28 @@ static void audioTests(void) {
         NSDictionary *plan = rbPlaybackPlan(rbm_root());
         return playDialogue(plan).gain == 0.5 && stackVolume(plan[@"master"]) == 0.8;
     });
+    test("undo and redo of a level rebuild the playing stream after Final Cut's undo, not inside it", ^BOOL{
+        CMTime start = CMTimeMake(3000, 600), rebuilt = CMTimeMake(3030, 600); // one rebuild seeks 0.05 s
+        project(YES); host.undoManager.groupsByEvent = NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"]) return FAILED;
+        NSDate *drained = [NSDate dateWithTimeIntervalSinceNow:.05];
+        while (drained.timeIntervalSinceNow > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false);
+        host.isPlaying = YES;
+        for (NSNumber *redo in @[@NO, @YES]) {
+            host.playheadTime = start;
+            if (redo.boolValue) [host.undoManager redo]; else [host.undoManager undo];
+            if (CMTimeCompare(host.playheadTime, start)) return FAILED;
+            NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:.05];
+            while (limit.timeIntervalSinceNow > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false);
+            if (CMTimeCompare(host.playheadTime, rebuilt)) return FAILED;
+            if (fabs(dialogue().gain - (redo.boolValue ? rbm_lin(-12) : .5)) > 1e-6) return FAILED;
+        }
+        // Stopped: undo leaves the playhead alone.
+        host.isPlaying = NO; host.playheadTime = start; [host.undoManager undo];
+        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:.05];
+        while (limit.timeIntervalSinceNow > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false);
+        return CMTimeCompare(host.playheadTime, start) == 0;
+    });
     test("a mute during playback rebuilds the stream once, for shown mixes only", ^BOOL{
         BOOL (^moved)(void) = ^BOOL {
             BOOL changed = CMTimeCompare(host.playheadTime, CMTimeMake(3000, 600)) != 0;
