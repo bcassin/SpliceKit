@@ -1,11 +1,19 @@
 // Use the embedded Lua VM with scripts and watchers isolated in temporary folders.
+#import <Foundation/Foundation.h>
+#import <CoreServices/CoreServices.h>
+static BOOL failCreate, failStart;
+#define FSEventStreamCreate(...) (failCreate ? NULL : FSEventStreamCreate(__VA_ARGS__))
+#define FSEventStreamStart(stream) (!failStart && FSEventStreamStart(stream))
 #import "../Sources/SpliceKitLua.m"
+#undef FSEventStreamStart
+#undef FSEventStreamCreate
 #import "../Sources/SpliceKitLuaPanel.m"
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d failed: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 static NSMutableDictionary<NSString *, SpliceKitMethodHandler> *methods;
 static NSDictionary *lastRequest;
 static dispatch_semaphore_t entered, resume;
+static NSUInteger startupCallbacks;
 static void waitFor(BOOL (^condition)(void)) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
     while (!condition()) {
@@ -23,6 +31,7 @@ static void waitFor(BOOL (^condition)(void)) {
 @end
 @interface TestPanel : SpliceKitLuaPanel
 @property BOOL resetFinished;
+@property NSUInteger submissions;
 @end
 @implementation TestPanel
 - (void)appendOutput:(NSString *)text color:(NSColor *)color {
@@ -32,6 +41,11 @@ static void waitFor(BOOL (^condition)(void)) {
 - (BOOL)isComplete:(NSString *)code {
     CHECK(!NSThread.isMainThread);
     return [super isComplete:code];
+}
+- (void)recordSubmission:(NSString *)code {
+    (void)code;
+    CHECK(NSThread.isMainThread);
+    self.submissions++;
 }
 @end
 
@@ -56,6 +70,11 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
     if ([method isEqual:@"lua.getState"]) result = SpliceKit_handleLuaGetState(params);
     if (result[@"error"]) return @{@"error": @{@"code": @(-32000), @"message": result[@"error"]}};
     if (result) return @{@"result": result};
+    if ([method isEqual:@"test.main"]) {
+        CHECK(!NSThread.isMainThread);
+        SpliceKit_executeOnMainThread(^{ startupCallbacks++; });
+        return @{@"result": @YES};
+    }
     if ([method isEqual:@"test.wait"]) {
         dispatch_semaphore_signal(entered);
         CHECK(!dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
@@ -95,6 +114,78 @@ static void checkLuaQueue(void) {
     CHECK([panel.multilineBuffer isEqual:@"for i=1,2 do"]);
     CHECK([SpliceKitLua_execute(@"busy == nil")[@"result"] isEqual:@"true"]);
     puts("PASS panel reset and syntax check keep main free, ignore duplicate submit and detect incomplete input");
+
+    __block BOOL checked = NO;
+    dispatch_async(panel.submissionQueue, ^{
+        for (NSString *code in @[@"math.pi", @"variable", @"1 + 2", @"x = 1", @"if t[1] then end"])
+            CHECK([panel isComplete:code]);
+        for (NSString *code in @[@"if t[1]", @"for i=1,2 do", @"if t[1] -- comment"])
+            CHECK(![panel isComplete:code]);
+        CHECK([[panel luaQuote:@"a]]b]="] isEqual:@"[==[a]]b]=]==]"]);
+        dispatch_async(dispatch_get_main_queue(), ^{ checked = YES; });
+    });
+    waitFor(^BOOL{ return checked; });
+    puts("PASS expression-first syntax checks and trailing long-string delimiter prefixes");
+
+    for (NSString *line in @[@"cancelled = true end", @"cancelled = true"]) {
+        entered = dispatch_semaphore_create(0);
+        resume = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            CHECK([SpliceKitLua_execute(@"sk.rpc('test.wait')")[@"ok"] boolValue]);
+        });
+        CHECK(!dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+        panel.multilineBuffer = @"if true then";
+        input.stringValue = line;
+        [panel inputSubmitted:nil];
+        CHECK(panel.checkingInput);
+        CHECK([panel control:(id)input textView:(id)input doCommandBySelector:@selector(cancelOperation:)]);
+        CHECK(!panel.checkingInput && !panel.multilineBuffer);
+        __block BOOL drained = NO;
+        dispatch_async(panel.submissionQueue, ^{
+            dispatch_async(dispatch_get_main_queue(), ^{ drained = YES; });
+        });
+        dispatch_semaphore_signal(resume);
+        waitFor(^BOOL{ return drained; });
+        CHECK(!panel.multilineBuffer && !panel.submissions);
+        CHECK([SpliceKitLua_execute(@"cancelled == nil")[@"result"] isEqual:@"true"]);
+    }
+    puts("PASS Escape cancels queued complete and incomplete continuations without execution or history");
+}
+
+static void checkStartup(NSString *folder) {
+    sScriptsDir = [folder stringByAppendingPathComponent:@"startup"];
+    NSString *autoDir = [sScriptsDir stringByAppendingPathComponent:@"auto"];
+    CHECK([NSFileManager.defaultManager createDirectoryAtPath:autoDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    NSString *plugin = [sScriptsDir stringByAppendingPathComponent:@"init.lua"];
+    NSString *script = [autoDir stringByAppendingPathComponent:@"probe.lua"];
+    CHECK([@"sk.rpc('test.main'); loadedID = _PLUGIN_ID" writeToFile:plugin atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([@"assert(loadedID == 'startup.plugin' and _PLUGIN_ID == nil); ranAuto = sk.rpc('test.main')"
+           writeToFile:script atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    SpliceKitLua_startScripts(^{
+        CHECK(!NSThread.isMainThread);
+        CHECK([SpliceKitLua_executePluginFile(plugin, @"startup.plugin")[@"ok"] boolValue]);
+    });
+    waitFor(^BOOL{ return startupCallbacks == 2; });
+    CHECK([SpliceKitLua_execute(@"ranAuto")[@"result"] isEqual:@"true"]);
+    sScriptsDir = nil;
+    puts("PASS startup loads plug-ins before auto scripts and services main-thread RPCs from both");
+}
+
+static void checkFormatterFailure(NSString *folder) {
+    NSString *code = @"print('before'); return 1, setmetatable({}, {__tostring = function() error('boom') end})";
+    NSString *path = [folder stringByAppendingPathComponent:@"formatter.lua"];
+    CHECK([code writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    for (NSNumber *file in @[@NO, @YES]) {
+        NSDictionary *failure = file.boolValue ? SpliceKitLua_executeFile(path) : SpliceKitLua_execute(code);
+        CHECK(failure[@"ok"] == (__bridge id)kCFBooleanFalse && [failure[@"error"] containsString:@"boom"]);
+        CHECK(!failure[@"result"] && [failure[@"output"] isEqual:@"before\n"]);
+        dispatch_sync(sLuaQueue, ^{ CHECK(!lua_gettop(sLuaState) && !sExecutionStartTime && !sPrintBuffer); });
+        NSDictionary *next = SpliceKitLua_execute(@"return 42, 'ok'");
+        CHECK([next[@"result"] isEqual:@"42\tok"] && ![next[@"output"] length]);
+    }
+    CHECK([SpliceKitLua_execute(@"return setmetatable({}, {__tostring = function() return {} end})")[@"error"] length]);
+    CHECK([SpliceKitLua_execute(@"6 * 7")[@"result"] isEqual:@"42"]);
+    puts("PASS thrown __tostring in a chunk or file reports an error and leaves the VM usable");
 }
 
 static void checkFileWatcher(NSString *folder) {
@@ -113,6 +204,16 @@ static void checkFileWatcher(NSString *folder) {
     });
     waitFor(^BOOL{ return watching; });
     CHECK([SpliceKitLua_getState()[@"watched_paths"] count] == 2);
+    FSEventStreamRef live = sEventStream;
+    NSSet *original = [sWatchedPaths copy];
+    failCreate = YES;
+    CHECK(SpliceKitLua_watchAction(@"add", folder)[@"error"]);
+    CHECK(live && sEventStream == live && [sWatchedPaths isEqual:original]);
+    failCreate = NO;
+    failStart = YES;
+    CHECK(SpliceKitLua_watchAction(@"remove", added)[@"error"]);
+    CHECK(sEventStream == live && [sWatchedPaths isEqual:original]);
+    failStart = NO;
     NSString *path = [autoDir stringByAppendingPathComponent:@"change.lua"];
     CHECK([@"watched = 1" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
     FSEventStreamFlushAsync(sEventStream);
@@ -122,11 +223,14 @@ static void checkFileWatcher(NSString *folder) {
     FSEventStreamFlushAsync(sEventStream);
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.7]];
     CHECK([SpliceKitLua_execute(@"watched")[@"result"] isEqual:@"1"]);
-    CHECK(![SpliceKitLua_watchAction(@"remove", sScriptsDir)[@"watched_paths"] count]);
+    failCreate = YES;
+    CHECK([SpliceKitLua_watchAction(@"remove", sScriptsDir)[@"status"] isEqual:@"removed"]);
+    CHECK(!sEventStream && !sWatchedPaths.count);
+    failCreate = NO;
     CHECK([SpliceKitLua_watchAction(@"add", added)[@"watched_paths"] isEqual:@[added]]);
     CHECK(![SpliceKitLua_watchAction(@"remove", added)[@"watched_paths"] count] && !sEventStream);
     sScriptsDir = nil;
-    puts("PASS FSEvents runs added auto scripts and respects removed watch paths");
+    puts("PASS FSEvents keeps live watches on create/start failure and stops on last removal");
 }
 
 static void checkPluginID(NSString *folder) {
@@ -211,6 +315,8 @@ int main(void) {
         CHECK([SpliceKitLua_executeFile(script)[@"error"] containsString:@"audio_ducking_4_1.lua"]);
         CHECK([SpliceKitLua_execute(@"dofile(fixturePath)")[@"error"] containsString:@"audio_ducking_4_1.lua"]);
         CHECK(!lastRequest && [[NSString stringWithContentsOfFile:script encoding:NSUTF8StringEncoding error:nil] isEqual:legacy]);
+        checkFormatterFailure(folder);
+        checkStartup(folder);
         checkFileWatcher(folder);
         checkPluginID(folder);
         CHECK([files removeItemAtPath:folder error:nil]);

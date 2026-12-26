@@ -7,20 +7,25 @@ enum ToolFailure: LocalizedError {
     // The complete request, including the newline, was sent without a usable reply.
     // Keep the method so a lost capability probe cannot be mistaken for a lost edit.
     case lostReply(method: String, reason: String)
+    // The RPC returned, but the native importer may still be running.
+    case uncertainImport(String)
 
     init(_ message: String) { self = .failure(message) }
 
-    var importFailure: [String: Value]? {
-        guard case .lostReply("fcpxml.import", let reason) = self else { return nil }
-        return ["status": "error", "uncertain": true,
-                "error": .string("\(reason) Inspect the project in Final Cut Pro before retrying.")]
+    var uncertainImportReport: [String: Value]? {
+        switch self {
+        case .lostReply("fcpxml.import", let reason), .uncertainImport(let reason):
+            return ["status": "error", "uncertain": true,
+                    "error": .string("\(reason) Inspect the project in Final Cut Pro before retrying.")]
+        default: return nil
+        }
     }
 
     var message: String {
         switch self {
         case .failure(let message): return message
-        case .lostReply(_, let reason):
-            if let importFailure, let report = try? Value.object(importFailure).json() { return report }
+        case .lostReply(_, let reason), .uncertainImport(let reason):
+            if let uncertainImportReport, let report = try? Value.object(uncertainImportReport).json() { return report }
             return reason
         }
     }
@@ -153,12 +158,18 @@ actor Bridge {
                     guard message.objectValue?["id"]?.intValue == sequence else { continue }
                     if let error = message.objectValue?["error"] {
                         let message = error.objectValue?["message"]?.stringValue ?? error.description
+                        if request.method == "fcpxml.import", error["data"]["uncertain"] == true {
+                            throw RPCFailure(message: message, uncertainImport: true)
+                        }
                         if !error["data"].isNull {
                             throw RPCFailure(message: "\(message)\n\(try error["data"].json())")
                         }
                         throw RPCFailure(message: message)
                     }
                     guard var result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
+                    if request.method == "fcpxml.import", result["uncertain"] == true {
+                        throw RPCFailure(message: result["error"].stringValue ?? "Import unconfirmed.", uncertainImport: true)
+                    }
                     // Older provisional share replies copied the pre-queue skipped list.
                     if request.method == "timeline.batchExport", result["uncertain"] == true,
                        result.fields["attemptedIndices"] == nil, let index = result["attemptedIndex"].intValue,
@@ -206,6 +217,7 @@ actor Bridge {
                 buffered.append(contentsOf: chunk.prefix(count))
             }
         } catch let error as RPCFailure {
+            if error.uncertainImport { throw ToolFailure.uncertainImport(error.message) }
             throw ToolFailure(error.message)
         } catch {
             if socket >= 0 { Darwin.close(socket) }
@@ -217,7 +229,10 @@ actor Bridge {
         }
     }
 
-    private struct RPCFailure: Error { let message: String }
+    private struct RPCFailure: Error {
+        let message: String
+        var uncertainImport = false
+    }
 }
 
 extension Value {

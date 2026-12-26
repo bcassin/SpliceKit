@@ -377,11 +377,14 @@ void SpliceKitPlugins_loadAll(void) {
             continue;
         }
 
-        // Load native first (if present), then Lua
+        // Discovery and Lua init run off main at launch. Keep native setup
+        // on main and finish it before Lua or any dependent plug-in runs.
         NSDictionary *entry = manifest[@"entry"];
-        BOOL loaded = NO;
+        __block BOOL loaded = NO;
         if (entry[@"native"]) {
-            loaded = SpliceKitPlugins_loadNative(manifest, pluginDir);
+            dispatch_block_t loadNative = ^{ loaded = SpliceKitPlugins_loadNative(manifest, pluginDir); };
+            if (NSThread.isMainThread) loadNative();
+            else dispatch_sync(dispatch_get_main_queue(), loadNative);
         }
         if (entry[@"lua"]) {
             loaded = SpliceKitPlugins_loadLua(manifest, pluginDir) || loaded;

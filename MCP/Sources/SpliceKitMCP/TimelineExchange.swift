@@ -713,7 +713,7 @@ struct TimelineExchange {
                 } catch {
                     failed = index
                     if error is CancellationError { summary["cancelled"] = true }
-                    if let failure = (error as? ToolFailure)?.importFailure {
+                    if let failure = (error as? ToolFailure)?.uncertainImportReport {
                         summary.merge(failure) { _, new in new }
                     } else {
                         summary["status"] = "error"

@@ -851,7 +851,7 @@ private let importedProject: Value = ["status": "imported", "importOK": true, "i
                                       "destinationToken": "Event-A"]
 private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"
 
-@Test func onlyLostImportRepliesAreUncertainAndNeverReplayed() async throws {
+@Test func lostImportRepliesAreUncertainOnlyAfterSendAndNeverReplayed() async throws {
     let docs: Value = [["xml": projectXML], ["xml": projectXML]]
     func checkFailure(_ bridge: Bridge, uncertain: Bool) async throws {
         do {
@@ -883,6 +883,42 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     #expect(probe.map { $0["method"].text } == ["system.version"])
     let sent = try await recordedRequests(replies: [reply(1, importReady)]) { try await checkFailure($0, uncertain: true) }
     #expect(sent.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+}
+
+@Test func importUncertaintyPreservesPriorCountsAndSkipsLaterDocuments() async throws {
+    let docs: Value = [["xml": projectXML], ["xml": projectXML], ["xml": projectXML], ["xml": projectXML]]
+    let accepted: Value = ["status": "accepted", "importOK": true, "importKind": "project", "destinationToken": "Event-A"]
+    let missing: Value = ["jsonrpc": "2.0", "id": 6]
+    let timeout: Value = ["id": 6, "error": ["code": -32000, "message": "Import timed out",
+                                            "data": ["importOK": false, "uncertain": true]]]
+    let refusal: Value = ["id": 6, "error": ["code": -32000, "message": "Event changed", "data": ["importOK": false]]]
+    for (envelope, uncertain) in [(missing, true), (timeout, true), (refusal, false)] {
+        let replies = [reply(1, importReady), reply(2, importedProject), reply(3, importReady),
+                       reply(4, accepted), reply(5, importReady), envelope]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            do {
+                _ = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf", destinationToken: "Event-A")
+                Issue.record("An unconfirmed document completed the collection")
+            } catch let failure as ToolFailure {
+                let report = try Value.string(failure.message).decodedJSON()
+                let rows = report["details"].list
+                #expect(report["status"] == "partial" && report["failedIndex"] == 2 && report["skippedIndices"] == [3])
+                #expect(report["timelines_imported"] == 1 && report["timelines_accepted"] == 1)
+                #expect(rows.map { $0["status"].text } == ["imported", "accepted", "error", "skipped"])
+                try #require(rows.count == 4)
+                #expect((report["uncertain"] == true) == uncertain)
+                #expect((rows[2]["uncertain"] == true) == uncertain)
+                if uncertain {
+                    #expect(report["error"] == rows[2]["error"])
+                    let reason = envelope == timeout ? "Import timed out" : "Missing bridge result"
+                    #expect(report["error"].text.contains(reason))
+                }
+            }
+        }
+        let methods = requests.map { $0["method"].text }
+        #expect(methods == ["system.version", "fcpxml.import", "system.version", "fcpxml.import",
+                            "system.version", "fcpxml.import"])
+    }
 }
 
 @Test func internalProjectImportsProbeCapabilitiesAndValidateReceipts() async throws {

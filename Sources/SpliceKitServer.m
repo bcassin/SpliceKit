@@ -2198,7 +2198,8 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
             dispatch_semaphore_signal(sem);
         }];
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)))
-        return @{@"error": @"Opening FCPXML timed out. The import may still complete."};
+        return @{@"error": @"Opening FCPXML timed out. The import may still complete.",
+                 @"importOK": @NO, @"uncertain": @YES};
     if (!opened) return @{@"error": @"Failed to open FCPXML file"};
     return @{@"status": @"accepted", @"importOK": @YES, @"importKind": kind,
              @"method": @"file",
@@ -2589,7 +2590,11 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             [privateBoard releaseGlobally];
         }
     });
-    if (!finished || !result) return @{@"error": @"FCPXML import timed out. Check the library before retrying.", @"importOK": @NO};
+    // A running importer can outlive the dispatch timeout. Don't inspect
+    // its in-flight result or authorize a second attempt via file fallback.
+    if (!finished || !result)
+        return @{@"error": @"FCPXML import timed out. Check the library before retrying.",
+                 @"importOK": @NO, @"uncertain": @YES};
     if (expected && [result[@"canUseFile"] boolValue]) {
         return @{@"error": result[@"error"] ?: @"The selected import destination is unavailable",
                  @"importOK": @NO, @"importKind": kind, @"canUseFile": @NO};
@@ -14727,24 +14732,34 @@ static BOOL SpliceKit_gainOperation(id channel, BOOL (^edit)(void)) {
     }
 }
 
-static BOOL SpliceKit_writeGain(id channel, double value, SpliceKit_CMTime time, BOOL timed, BOOL replace,
-                                NSDictionary *before, BOOL (^stillCurrent)(void)) {
+static BOOL SpliceKit_writeGain(id channel, double value, SpliceKit_CMTime time, BOOL timed,
+                                BOOL (^stillCurrent)(void), dispatch_block_t didSet) {
     @try {
-        if (timed && (!before[@"keys"] || !SpliceKit_canInspectGainKeys(channel))) return NO;
         BOOL wrote = SpliceKit_gainOperation(channel, ^BOOL{
             // FCP's slider touches the value inside operationBegin/End.
             if (!isfinite(SpliceKit_checkedGain(channel, time))) return NO;
-            if (stillCurrent && !stillCurrent()) return NO;
-            if (replace && !SpliceKit_removeChannelKeyframes(channel)) return NO;
             SEL set = NSSelectorFromString(@"setCurveDoubleValue:atTime:options:");
-            if (SpliceKit_returnsBool(channel, set))
-                return ((BOOL (*)(id, SEL, double, SpliceKit_CMTime, unsigned int))objc_msgSend)(
-                    channel, set, value, time, timed ? 1 : 0);
-            return SpliceKit_setChannelValueAtTimeWithOptions(channel, value, time, timed ? 1 : 0);
+            if (![channel respondsToSelector:set]) return NO;
+            BOOL reportsResult = SpliceKit_returnsBool(channel, set);
+            if (!stillCurrent()) return NO;
+            BOOL accepted = YES;
+            @try {
+                if (reportsResult)
+                    accepted = ((BOOL (*)(id, SEL, double, SpliceKit_CMTime, unsigned int))objc_msgSend)(
+                        channel, set, value, time, timed ? 1 : 0);
+                else
+                    ((void (*)(id, SEL, double, SpliceKit_CMTime, unsigned int))objc_msgSend)(
+                        channel, set, value, time, timed ? 1 : 0);
+            } @finally {
+                // A throwing setter can also have changed the curve. Pin its
+                // result before operationEnd can deliver unrelated edits.
+                if (didSet) didSet();
+            }
+            return accepted;
         });
-        if (!wrote || !SpliceKit_gainEquals(SpliceKit_checkedGain(channel, time), value)) return NO;
-        if (!timed) return SpliceKit_gainKeyCount(channel) == 0;
-        return SpliceKit_gainPointMatches(replace ? @[] : before[@"keys"], SpliceKit_gainKeys(channel), time, value);
+        // Timed readback needs the caller's live attachment check first.
+        return wrote && (timed || (SpliceKit_gainEquals(SpliceKit_checkedGain(channel, time), value) &&
+                                   SpliceKit_gainKeyCount(channel) == 0));
     } @catch (NSException *e) {
         return NO;
     }
@@ -14848,39 +14863,56 @@ static BOOL SpliceKit_restoreGainIfCurrent(id channel, NSDictionary *before, NSD
            (!guarded || attached());
 }
 
-// A failed insertion can leave both old and new keys. Remove only unexpected
-// times when possible, then restore the saved curve (configure merges keys).
+// Only the delta pinned at the setter belongs to this operation. A changed
+// curve at operationEnd (or while opening recovery) is not ours to overwrite.
 // Never issue a constant setter in response to a failed timed request.
-static BOOL SpliceKit_restoreTimedGain(id channel, NSDictionary *before) {
-    if (SpliceKit_gainMatchesSnapshot(channel, before)) return YES;
+static BOOL SpliceKit_restoreTimedGain(id channel, NSDictionary *before, NSDictionary *observed,
+                                       BOOL (^attached)(void)) {
+    BOOL (^matches)(NSDictionary *) = ^BOOL(NSDictionary *expected) {
+        return attached() && SpliceKit_gainMatchesSnapshotWithPrecision(channel, expected, YES) && attached();
+    };
+    if (matches(before)) return YES;
+    if (!observed || !matches(observed)) return NO;
     BOOL finished = SpliceKit_gainOperation(channel, ^BOOL{
-        NSArray *keys = SpliceKit_gainKeys(channel);
-        if (!keys) return NO;
+        if (!matches(observed)) return NO;
         NSArray *original = before[@"keys"];
+        NSMutableArray *remaining = [observed[@"keys"] mutableCopy];
+        NSDictionary *expected = observed;
         SEL remove = NSSelectorFromString(@"removeKeyframeAtTime:");
         NSUInteger i = 0;
-        for (NSDictionary *key in keys) {
+        for (NSDictionary *key in observed[@"keys"]) {
             CMTime time = [key[@"time"] CMTimeValue];
             while (i < original.count && CMTimeCompare([original[i][@"time"] CMTimeValue], time) < 0) i++;
             if (i < original.count && CMTimeCompare([original[i][@"time"] CMTimeValue], time) == 0) continue;
             if (![channel respondsToSelector:remove]) {
-                // Never erase surviving automation just to undo an insert.
-                // If the host merges instead of replacing, the final check
-                // will explicitly flag any remaining unexpected point.
-                if (!original.count && !SpliceKit_removeChannelKeyframes(channel)) return NO;
-                break;
+                // Only a previously empty curve can be cleared wholesale.
+                if (original.count || remaining.count != 1) return NO;
+                return SpliceKit_removeChannelKeyframesIfCurrent(channel, ^BOOL(NSInteger count) {
+                    return count == 1 && matches(expected);
+                });
             }
-            if (SpliceKit_returnsBool(channel, remove))
-                ((BOOL (*)(id, SEL, CMTime))objc_msgSend)(channel, remove, time);
-            else
+            BOOL reportsResult = SpliceKit_returnsBool(channel, remove);
+            if (!matches(expected)) return NO;
+            if (reportsResult) {
+                if (!((BOOL (*)(id, SEL, CMTime))objc_msgSend)(channel, remove, time)) return NO;
+            } else {
                 ((void (*)(id, SEL, CMTime))objc_msgSend)(channel, remove, time);
+            }
+            [remaining removeObjectIdenticalTo:key];
+            expected = @{@"gain": observed[@"gain"], @"keys": remaining};
+            if (!matches(expected)) return NO;
         }
-        if (before[@"state"])
-            ((void (*)(id, SEL, id))objc_msgSend)(channel, NSSelectorFromString(@"configureWithChannelState:"),
-                                                  before[@"state"]);
+        // configureWithChannelState: merges points. Skip it if removal
+        // already restored the curve, and recheck after every callback.
+        if (!before[@"state"] || matches(before)) return YES;
+        SEL restore = NSSelectorFromString(@"configureWithChannelState:");
+        BOOL reportsResult = SpliceKit_returnsBool(channel, restore);
+        if (!matches(expected)) return NO;
+        if (reportsResult) return ((BOOL (*)(id, SEL, id))objc_msgSend)(channel, restore, before[@"state"]);
+        ((void (*)(id, SEL, id))objc_msgSend)(channel, restore, before[@"state"]);
         return YES;
     });
-    return finished && SpliceKit_gainMatchesSnapshot(channel, before);
+    return finished && matches(before);
 }
 
 // Use the audio stack for a single fader and the shared sequence for a
@@ -14993,7 +15025,7 @@ static NSDictionary *SpliceKit_writeSelectedConstantVolume(SKMixerSession *sessi
         attempted = YES;
         return YES;
     };
-    BOOL wrote = attached() && SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, NO, before, current);
+    BOOL wrote = attached() && SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, current, nil);
     NSDictionary *observed = attempted ? SpliceKit_captureGain(channel) : nil;
     BOOL requested = observed && SpliceKit_gainEquals([observed[@"gain"] doubleValue], gain);
     // A cancelled action can reselect the original clip. That does not
@@ -15273,21 +15305,26 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *ses
             !SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, YES))
             return @{@"error": @"Ducking selection, project, source or curve changed. No point written."};
     }
+    // Losing selection invalidates the write receipt. Recovery can still
+    // address the original clip, but only while it owns this exact channel.
+    BOOL (^attached)(void) = ^BOOL{
+        @try {
+            return !session.closed && !sMixerGesture && SKEditActive(timeline, sequence) &&
+                   SKEditObject(sequence, @"primaryObject") == primary &&
+                   (!handle || SpliceKit_resolveHandle(handle) == clip) && SpliceKit_gainClipInProject(primary, clip) &&
+                   SpliceKit_timedGainStack(clip) == stack && SKEditObject(stack, @"audioLevelChannel") == channel;
+        } @catch (NSException *e) { return NO; }
+    };
     // operationBegin and the host's initial sample can run editor callbacks.
     // A refusal here owns no changes, so it must never replay the old curve.
-    BOOL (^attached)(void) = ^BOOL{
-        return !session.closed && !sMixerGesture && SKEditActive(timeline, sequence) &&
-               SKEditObject(sequence, @"primaryObject") == primary && SpliceKit_singleGainSelection(timeline) == clip &&
-               (!handle || SpliceKit_resolveHandle(handle) == clip) && SpliceKit_gainClipInProject(primary, clip) &&
-               SpliceKit_timedGainStack(clip) == stack && SKEditObject(stack, @"audioLevelChannel") == channel;
-    };
     __block BOOL mayHaveWritten = NO;
+    __block NSDictionary *observed = nil;
     BOOL (^current)(void) = ^BOOL{
-        if (!attached()) return NO;
+        if (SpliceKit_singleGainSelection(timeline) != clip || !attached()) return NO;
         if (saved) {
             if (session.ducking != saved || !saved.selected ||
                 !SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, YES)) return NO;
-        } else if (!SpliceKit_gainMatchesSnapshot(channel, before)) return NO;
+        }
         SpliceKit_CMTime live = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
         if (!SpliceKit_isNumericTime(live) ||
             CMTimeCompare(CMTimeMakeWithEpoch(live.value, live.timescale, live.epoch),
@@ -15296,32 +15333,51 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *ses
         if (!SpliceKit_isNumericTime(converted) ||
             CMTimeCompare(CMTimeMakeWithEpoch(converted.value, converted.timescale, converted.epoch),
                           CMTimeMakeWithEpoch(local.value, local.timescale, local.epoch))) return NO;
+        if (!SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, YES) ||
+            SpliceKit_singleGainSelection(timeline) != clip || !attached()) return NO;
         mayHaveWritten = YES;
         return YES;
     };
-    BOOL wrote = SpliceKit_writeGain(channel, gain, local, YES, NO, before, current);
+    BOOL wrote = SpliceKit_writeGain(channel, gain, local, YES, current, ^{
+        if (!attached()) return;
+        NSDictionary *snapshot = SpliceKit_captureGain(channel);
+        if (!snapshot || !attached()) return;
+        if (![snapshot[@"gain"] isEqual:before[@"gain"]] &&
+            !SpliceKit_gainEquals([snapshot[@"gain"] doubleValue], gain)) return;
+        // Keep even a damaged setter result for rollback, but never claim
+        // an unrelated curve that lacks our requested point.
+        CMTime wanted = CMTimeMakeWithEpoch(local.value, local.timescale, local.epoch);
+        for (NSDictionary *key in snapshot[@"keys"]) {
+            if (!CMTimeCompare([key[@"time"] CMTimeValue], wanted) &&
+                SpliceKit_gainEquals([key[@"gain"] doubleValue], gain)) {
+                observed = snapshot;
+                break;
+            }
+        }
+    });
     if (!mayHaveWritten)
         return @{@"error": @"Volume operation refused or target changed before the setter. No point written."};
     double actual = NAN;
     @try {
-        if (wrote) actual = SpliceKit_checkedGain(channel, local);
-        NSDictionary *after = nil;
+        if (wrote && SpliceKit_gainPointMatches(before[@"keys"], observed[@"keys"], local, gain) && attached())
+            actual = SpliceKit_checkedGain(channel, local);
         if (saved && wrote && SpliceKit_gainEquals(actual, gain)) {
-            after = SpliceKit_captureGain(channel);
-            wrote = SpliceKit_gainPointMatches(before[@"keys"], after[@"keys"], local, gain) &&
-                    SKEditSameItems(SKEditSelection(timeline), @[clip]) &&
+            wrote = SKEditSameItems(SKEditSelection(timeline), @[clip]) &&
                     SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, NO);
         }
         // The setter or operationEnd can detach an otherwise readable channel.
-        if (wrote && !attached()) wrote = NO;
-        if (wrote && after) saved.expectedGain = after;
+        wrote = wrote && SpliceKit_gainEquals(actual, gain) &&
+                SpliceKit_gainMatchesSnapshotWithPrecision(channel, observed, YES) &&
+                SpliceKit_singleGainSelection(timeline) == clip && attached();
+        if (wrote && saved) saved.expectedGain = observed;
     } @catch (NSException *e) { wrote = NO; }
-    if (!wrote || !SpliceKit_gainEquals(actual, gain)) {
+    if (!wrote) {
         saved.selected = NO;
-        BOOL restored = SpliceKit_restoreTimedGain(channel, before);
+        BOOL restored = SpliceKit_restoreTimedGain(channel, before, observed, attached);
         return @{@"error": restored ? @"Timed volume rejected. Original curve verified."
                                     : @"Timed volume failed and recovery is unconfirmed. Inspect the affected curve.",
                  @"status": restored ? @"error" : @"partial", @"partial": restored ? @NO : @YES,
+                 @"uncertain": restored ? @NO : @YES,
                  @"clipHandle": handle ?: SpliceKit_storeHandle(clip),
                  @"playheadTime": SpliceKit_serializeCMTime(playhead), @"localTime": SpliceKit_serializeCMTime(local)};
     }
@@ -28262,8 +28318,8 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     else if ([method isEqualToString:@"fcpxml.import"] || [method isEqualToString:@"fcpxml.pasteImport"]) {
         result = [method isEqualToString:@"fcpxml.import"] ? SpliceKit_handleFCPXMLImport(params)
                                                           : SpliceKit_handlePasteboardImportXML(params);
-        // Keep explicit parse and import failures visible across JSON-RPC.
-        if (result[@"error"] && result[@"importOK"])
+        // Keep refusals and uncertain submissions distinct across JSON-RPC.
+        if (result[@"error"] && (result[@"importOK"] || result[@"uncertain"]))
             return @{@"error": @{@"code": @(-32000), @"message": result[@"error"], @"data": result}};
     } else if ([method isEqualToString:@"otio.toFCPXML"]) {
         result = SpliceKit_handleOTIOToFCPXML(params);

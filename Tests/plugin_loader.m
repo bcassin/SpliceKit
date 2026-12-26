@@ -14,6 +14,7 @@ void SpliceKit_registerPluginManifest(NSString *pluginId, NSDictionary *manifest
     [loaded addObject:pluginId];
 }
 void SpliceKit_registerPluginMethod(NSString *name, SpliceKitMethodHandler handler, NSDictionary *metadata) {
+    CHECK(NSThread.isMainThread); // Called by the native probe's init function.
     probe = handler;
 }
 void SpliceKit_unregisterPluginMethod(NSString *name) {}
@@ -50,7 +51,17 @@ int main(int argc, const char **argv) {
         NSString *dylib = [support stringByAppendingPathComponent:@"probe.dylib"];
         CHECK([NSFileManager.defaultManager copyItemAtPath:dylib
             toPath:[folder stringByAppendingPathComponent:@"probe.dylib"] error:nil]);
-        @autoreleasepool { SpliceKitPlugins_loadAll(); }
+        // Launch discovers plug-ins off main but native init needs AppKit's thread.
+        __block BOOL finished = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            @autoreleasepool { SpliceKitPlugins_loadAll(); }
+            dispatch_async(dispatch_get_main_queue(), ^{ finished = YES; });
+        });
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+        while (!finished) {
+            CHECK(deadline.timeIntervalSinceNow > 0);
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
         CHECK(probe);
         NSDictionary *result = probe(@{});
         CHECK(!result[@"error"]);

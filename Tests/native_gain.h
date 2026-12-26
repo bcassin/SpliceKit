@@ -601,8 +601,10 @@ static void checkConstantInspectorOwnership(void) {
 
 static void checkInspectorOperationGuard(void) {
     checkConstantInspectorOwnership();
-    for (NSString *change in @[@"stack", @"channel", @"selection"]) {
+    for (NSString *change in @[@"stack", @"channel", @"point", @"overwrite", @"recovery", @"selection"]) {
         GainRecoveryClip *clip = gainRecoveryClip(), *replacement = gainRecoveryClip();
+        replacement.points[@9] = @0.875;
+        NSDictionary *replacementCurve = replacement.channelState;
         GainTimeline *host = gainProject(@[clip, replacement]);
         host.selectedItems = @[clip];
         NSDictionary *before = clip.channelState;
@@ -611,14 +613,28 @@ static void checkInspectorOperationGuard(void) {
         clip.nextEnd = ^{
             if ([change isEqual:@"stack"]) target.audio = replacement;
             if ([change isEqual:@"channel"]) target.replacementLevel = replacement;
-            if ([change isEqual:@"selection"]) editor.selectedItems = @[replacement];
+            if ([change isEqual:@"point"]) target.points[@9] = @0.75;
+            if ([change isEqual:@"overwrite"]) target.points[@6] = @0.625;
+            if ([change isEqual:@"recovery"]) target.duringBegin = ^{ target.points[@9] = @0.75; };
+            if ([change isEqual:@"selection"] || [change isEqual:@"recovery"]) editor.selectedItems = @[replacement];
         };
         NSDictionary *response = SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@0.5, @"atPlayhead":@YES});
         CHECK(response[@"error"] && !response[@"keyframeVerified"] && !response[@"volumeCurveVerified"]);
-        CHECK(clip.timedWrites == 1 && [before isEqual:clip.channelState] && !clip.operationDepth);
+        CHECK(clip.timedWrites == 1 && !clip.staticWrites && !clip.operationDepth);
+        if ([change isEqual:@"selection"]) {
+            CHECK([before isEqual:clip.channelState] && response[@"partial"] == (__bridge id)kCFBooleanFalse);
+        } else {
+            CHECK(response[@"partial"] == (__bridge id)kCFBooleanTrue && [response[@"status"] isEqual:@"partial"]);
+            CHECK([response[@"uncertain"] isEqual:@YES] && ![response[@"error"] containsString:@"Original curve verified"]);
+            NSMutableDictionary *expected = [before[@"points"] mutableCopy];
+            expected[@6] = [change isEqual:@"overwrite"] ? @0.625 : @0.5;
+            if ([change isEqual:@"point"] || [change isEqual:@"recovery"]) expected[@9] = @0.75;
+            CHECK([clip.points isEqual:expected] && !clip.removals && !clip.configurations);
+        }
         CHECK(!replacement.setterCalls && !replacement.removals && !replacement.configurations);
+        CHECK([replacement.channelState isEqual:replacementCurve]);
     }
-    puts("PASS timed volume restores the original curve when operationEnd replaces the stack, channel or selection");
+    puts("PASS timed recovery requires the live channel and exact setter result, independently of selection");
     GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);
     GainTimeline *project = gainProject(@[source, other]);
     project.selectedItems = @[source];

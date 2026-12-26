@@ -64,8 +64,7 @@ static NSString *sScriptsDir = nil;
 // ============================================================================
 
 static void SpliceKitLua_registerSkModule(lua_State *L);
-static void SpliceKitLua_startFileWatcher(void);
-static void SpliceKitLua_stopFileWatcher(void);
+static BOOL SpliceKitLua_updateFileWatcher(NSMutableSet<NSString *> *paths);
 static void SpliceKitLua_sandboxStdlibs(lua_State *L);
 static void SpliceKitLua_installTimeoutHook(lua_State *L);
 static NSNumber *SpliceKitLua_elapsedMilliseconds(NSDate *startTime);
@@ -1548,15 +1547,19 @@ void SpliceKitLua_initialize(void) {
     });
 
     // Seed the default once, so removing it survives subsequent stream restarts.
-    sWatchedPaths = [NSMutableSet setWithObject:sScriptsDir];
-    SpliceKitLua_startFileWatcher();
+    sWatchedPaths = [NSMutableSet set];
+    if (!SpliceKitLua_updateFileWatcher([NSMutableSet setWithObject:sScriptsDir]))
+        SpliceKit_log(@"[Lua] Could not watch %@", sScriptsDir);
+}
 
-    // Execute any scripts in auto/ on launch.
-    // Use a global queue — SpliceKitLua_executeFile does its own dispatch_sync
-    // to sLuaQueue, and Lua code may call back to main thread.
+void SpliceKitLua_startScripts(dispatch_block_t loadPlugins) {
+    // Both jobs enter sLuaQueue synchronously and may call back to main.
+    // Complete plug-in registration before the first auto/ script starts.
+    NSString *autoDir = [sScriptsDir stringByAppendingPathComponent:@"auto"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *autoDir = [sScriptsDir stringByAppendingPathComponent:@"auto"];
-        NSArray *files = [fm contentsOfDirectoryAtPath:autoDir error:nil];
+        loadPlugins();
+        if (!autoDir) return;
+        NSArray *files = [NSFileManager.defaultManager contentsOfDirectoryAtPath:autoDir error:nil];
         for (NSString *file in files) {
             if ([file.pathExtension isEqualToString:@"lua"]) {
                 NSString *path = [autoDir stringByAppendingPathComponent:file];
@@ -1600,27 +1603,49 @@ BOOL SpliceKitLua_isInitialized(void) {
 #pragma mark - Execute
 // ============================================================================
 
+// __tostring may throw or return a non-string. Keep all conversions inside
+// pcall and replace each argument in place, without ObjC locals across a Lua error.
+static int SpliceKitLua_formatResults(lua_State *L) {
+    int count = lua_gettop(L);
+    if (!lua_checkstack(L, LUA_MINSTACK)) return luaL_error(L, "cannot format Lua results");
+    for (int i = 1; i <= count; i++) {
+        luaL_tolstring(L, i, NULL);
+        lua_replace(L, i);
+    }
+    return count;
+}
+
 // Both the REPL and file loader leave a compiled chunk or a load error on top.
 static NSDictionary *SpliceKitLua_runChunk(lua_State *L, int loadStatus, NSString *loadError, NSDate *startTime) {
+    int base = lua_gettop(L) - 1;
     int status = loadStatus == LUA_OK ? lua_pcall(L, 0, LUA_MULTRET, 0) : loadStatus;
     NSMutableDictionary *result = [NSMutableDictionary dictionary];
-    result[@"ok"] = status == LUA_OK ? @YES : @NO;
+    if (status == LUA_OK && lua_gettop(L) > base) {
+        int count = lua_gettop(L) - base;
+        if (lua_checkstack(L, 1)) {
+            lua_pushcfunction(L, SpliceKitLua_formatResults);
+            lua_insert(L, base + 1);
+            status = lua_pcall(L, count, LUA_MULTRET, 0);
+        } else {
+            result[@"error"] = @"Insufficient stack space to format Lua results";
+        }
+    }
     if (status != LUA_OK) {
         NSString *fallback = loadStatus == LUA_OK ? @"runtime error" : loadError;
-        result[@"error"] = lua_isstring(L, -1) ? SpliceKitLua_stringAt(L, -1) : fallback;
-        lua_pop(L, 1);
-    } else {
-        int nresults = lua_gettop(L);
+        // Decode numeric errors without asking Lua to allocate a new string
+        // outside the protected call. Do not traverse arbitrary error objects.
+        int type = lua_type(L, -1);
+        result[@"error"] = (type == LUA_TSTRING || type == LUA_TNUMBER)
+            ? [SpliceKitLua_toObjC(L, -1) description] : fallback;
+    } else if (!result[@"error"]) {
         NSMutableArray *values = [NSMutableArray array];
-        for (int i = 1; i <= nresults; i++) {
-            luaL_tolstring(L, i, NULL);
-            [values addObject:SpliceKitLua_stringAt(L, -1)];
-            lua_pop(L, 1);
-        }
-        lua_pop(L, nresults);
+        for (int i = base + 1; i <= lua_gettop(L); i++)
+            [values addObject:SpliceKitLua_stringAt(L, i)];
         NSString *text = [values componentsJoinedByString:@"\t"];
         if (text.length) result[@"result"] = text;
     }
+    lua_settop(L, base);
+    result[@"ok"] = result[@"error"] ? @NO : @YES;
     result[@"output"] = [sPrintBuffer copy];
     result[@"durationMs"] = SpliceKitLua_elapsedMilliseconds(startTime);
     sExecutionStartTime = nil;
@@ -1781,7 +1806,8 @@ static void SpliceKitLua_fsEventCallback(
     const FSEventStreamEventFlags eventFlags[],
     const FSEventStreamEventId eventIds[])
 {
-    (void)streamRef; (void)info; (void)eventFlags; (void)eventIds;
+    (void)info; (void)eventFlags; (void)eventIds;
+    if (streamRef != sEventStream) return;
     CFArrayRef paths = (CFArrayRef)eventPaths;
 
     for (size_t i = 0; i < numEvents; i++) {
@@ -1823,34 +1849,32 @@ static void SpliceKitLua_fsEventCallback(
     }
 }
 
-static void SpliceKitLua_startFileWatcher(void) {
-    NSArray *pathsToWatch = [sWatchedPaths allObjects];
-    FSEventStreamContext ctx = {0, NULL, NULL, NULL, NULL};
-
-    sEventStream = FSEventStreamCreate(
-        kCFAllocatorDefault,
-        &SpliceKitLua_fsEventCallback,
-        &ctx,
-        (__bridge CFArrayRef)pathsToWatch,
-        kFSEventStreamEventIdSinceNow,
-        0.2,  // latency in seconds
-        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes
-    );
-
-    if (sEventStream) {
-        FSEventStreamSetDispatchQueue(sEventStream, dispatch_get_main_queue());
-        FSEventStreamStart(sEventStream);
-        SpliceKit_log(@"[Lua] File watcher started on %@", pathsToWatch);
+// Main owns both the stream and its path set. Prepare a replacement before
+// retiring the live stream, including when removing only some of the paths.
+static BOOL SpliceKitLua_updateFileWatcher(NSMutableSet<NSString *> *paths) {
+    FSEventStreamRef candidate = NULL;
+    if (paths.count) {
+        FSEventStreamContext ctx = {0, NULL, NULL, NULL, NULL};
+        candidate = FSEventStreamCreate(kCFAllocatorDefault, &SpliceKitLua_fsEventCallback, &ctx,
+            (__bridge CFArrayRef)paths.allObjects, kFSEventStreamEventIdSinceNow, 0.2,
+            kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes);
+        if (!candidate) return NO;
+        FSEventStreamSetDispatchQueue(candidate, dispatch_get_main_queue());
+        if (!FSEventStreamStart(candidate)) {
+            FSEventStreamInvalidate(candidate);
+            FSEventStreamRelease(candidate);
+            return NO;
+        }
     }
-}
-
-static void SpliceKitLua_stopFileWatcher(void) {
     if (sEventStream) {
         FSEventStreamStop(sEventStream);
         FSEventStreamInvalidate(sEventStream);
         FSEventStreamRelease(sEventStream);
-        sEventStream = NULL;
     }
+    sEventStream = candidate;
+    sWatchedPaths = paths;
+    if (candidate) SpliceKit_log(@"[Lua] File watcher started on %@", paths.allObjects);
+    return YES;
 }
 
 NSDictionary *SpliceKitLua_watchAction(NSString *action, NSString *path) {
@@ -1860,28 +1884,24 @@ NSDictionary *SpliceKitLua_watchAction(NSString *action, NSString *path) {
         return result ?: @{@"error": @"Lua watcher request timed out."};
     }
     if (!sWatchedPaths) return @{@"error": @"Lua watcher not initialized."};
-    if ([action isEqualToString:@"add"] && path.length > 0) {
-        // Expand tilde
-        path = [path stringByExpandingTildeInPath];
+    if ([action isEqualToString:@"list"]) return @{@"watched_paths": sWatchedPaths.allObjects};
+    BOOL adding = [action isEqualToString:@"add"];
+    if (!path.length || (!adding && ![action isEqualToString:@"remove"]))
+        return @{@"error": @"invalid action (use: add, remove, list)"};
+    path = [path stringByExpandingTildeInPath];
+    NSMutableSet<NSString *> *paths = [sWatchedPaths mutableCopy];
+    if (adding) {
         BOOL isDir = NO;
         if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || !isDir) {
             return @{@"error": [NSString stringWithFormat:@"directory not found: %@", path]};
         }
-        [sWatchedPaths addObject:path];
-        // Restart watcher with new paths
-        SpliceKitLua_stopFileWatcher();
-        SpliceKitLua_startFileWatcher();
-        return @{@"status": @"added", @"watched_paths": [sWatchedPaths allObjects]};
-    } else if ([action isEqualToString:@"remove"] && path.length > 0) {
-        path = [path stringByExpandingTildeInPath];
-        [sWatchedPaths removeObject:path];
-        SpliceKitLua_stopFileWatcher();
-        if (sWatchedPaths.count > 0) SpliceKitLua_startFileWatcher();
-        return @{@"status": @"removed", @"watched_paths": [sWatchedPaths allObjects]};
-    } else if ([action isEqualToString:@"list"]) {
-        return @{@"watched_paths": [sWatchedPaths allObjects]};
+        [paths addObject:path];
+    } else {
+        [paths removeObject:path];
     }
-    return @{@"error": @"invalid action (use: add, remove, list)"};
+    if (!SpliceKitLua_updateFileWatcher(paths))
+        return @{@"error": @"Could not start Lua file watcher.", @"watched_paths": sWatchedPaths.allObjects};
+    return @{@"status": adding ? @"added" : @"removed", @"watched_paths": sWatchedPaths.allObjects};
 }
 
 // ============================================================================

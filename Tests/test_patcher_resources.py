@@ -27,7 +27,27 @@ class PatcherResourceTests(unittest.TestCase):
         link = next(line for line in commands if line.endswith(" -o build/SpliceKit"))
         self.assertIn(" build/obj/RolesBasedMixer/RoleBus.o ", link)
         self.assertIn(" -framework CoreMIDI ", link)
-        self.assertIn("nm -arch all -u build/SpliceKit", build)
+        check = next(line for line in commands if "nm -arch all -u build/SpliceKit" in line)
+        self.assertIn("^_(SpliceKit|SKEdit|SKBatchSummary)", check)
+
+        # Run only the expanded symbol check against a disposable output.
+        with tempfile.TemporaryDirectory(prefix="SpliceKit symbols ") as temp:
+            output = Path(temp) / "build/SpliceKit"
+            output.parent.mkdir()
+            nm = Path(temp) / "nm"
+            env = dict(os.environ, PATH=temp + os.pathsep + os.environ["PATH"])
+            for symbol in (None, "_SpliceKitLua_executePluginFile", "_SpliceKitPlugins_loadAll", "_NSLog"):
+                with self.subTest(symbol=symbol):
+                    output.touch()
+                    script = ("echo 'SpliceKit (for architecture arm64):'\necho _NSLog\n"
+                              f"echo 'SpliceKit (for architecture x86_64):'\necho {symbol}\n")
+                    nm.write_text("#!/bin/sh\n" + ("exit 7\n" if symbol is None else script))
+                    nm.chmod(0o755)
+                    result = subprocess.run(["/bin/sh", "-c", check], cwd=temp, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, symbol == "_NSLog", result.stderr)
+                    self.assertEqual(output.exists(), symbol == "_NSLog")
+                    if symbol != "_NSLog":
+                        self.assertIn(symbol or "cannot enumerate", result.stderr)
 
     def test_incremental_build_replaces_transcriber_sources_and_signs_the_bundled_binaries(self):
         with tempfile.TemporaryDirectory(prefix="SpliceKit resources ") as temp:

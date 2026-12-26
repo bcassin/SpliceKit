@@ -813,6 +813,10 @@ class BridgeConnection:
                     continue
                 if "error" in resp:
                     error = resp["error"]
+                    if method == "fcpxml.import" and isinstance(error, dict):
+                        data = error.get("data")
+                        if isinstance(data, dict) and data.get("uncertain") is True:
+                            return {"error": error, "uncertain": True}
                     if method == "inspector.set" and isinstance(error, dict):
                         # Even partial=false means the write failed and the curve was restored.
                         # Keep recovery details separate from the RPC failure they describe.
@@ -829,7 +833,7 @@ class BridgeConnection:
                         return {"error": message}
                     return {"error": error}
                 if "result" not in resp:
-                    return {"error": "Missing bridge result"}
+                    raise ConnectionError("Missing bridge result")
                 result = resp["result"]
                 if (isinstance(result, dict) and method.startswith(("scene.", "transcript."))
                         and result.get("status") in ("partial", "error")):
@@ -1654,7 +1658,7 @@ _BOUND_IMPORT_FLAGS = ("fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerif
 
 
 class UncertainImport(BridgeError):
-    """The bridge may have imported the project before the reply was lost."""
+    """A submitted import may have completed or may still be running."""
 
 
 def _insert_xml(xml, internal=True, *, require_project=None, allow_file_fallback=None,

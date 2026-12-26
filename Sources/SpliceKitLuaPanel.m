@@ -72,6 +72,7 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
 @property (nonatomic, copy) NSString *multilineBuffer;
 @property (nonatomic, strong) dispatch_queue_t submissionQueue;
 @property (nonatomic) BOOL checkingInput;
+@property (nonatomic) NSUInteger submissionGeneration;
 @property (nonatomic) NSUInteger outputLineCount;
 @end
 
@@ -377,19 +378,25 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
 
     // Check and run in the same submission so a later reset cannot overtake it.
     self.checkingInput = YES;
+    NSUInteger generation = ++self.submissionGeneration;
     dispatch_async(self.submissionQueue, ^{
         BOOL complete = [self isComplete:code];
-        dispatch_async(dispatch_get_main_queue(), ^{
+        // The probe has released the VM. Let main commit or cancel this
+        // submission before running it, without yielding the submission queue.
+        __block BOOL execute = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            if (generation != self.submissionGeneration) return;
             self.checkingInput = NO;
             if (complete) {
                 self.multilineBuffer = nil;
                 [self recordSubmission:code];
+                execute = YES;
             } else {
                 self.multilineBuffer = code;
                 self.inputField.placeholderString = @"... (continue or press Escape to cancel)";
             }
         });
-        if (complete) {
+        if (execute) {
             NSDictionary *result = SpliceKitLua_execute(code);
             dispatch_async(dispatch_get_main_queue(), ^{
                 [self appendExecutionResult:result sourceLabel:@"code"];
@@ -415,13 +422,13 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
 
 // Check if Lua code is a complete chunk (no unclosed blocks)
 - (BOOL)isComplete:(NSString *)code {
-    // Try to compile: if it fails with <eof> in the error, it's incomplete
+    // Match the executor's expression-first order. Only the final statement
+    // diagnostic can request more input. Neither compiled chunk runs here.
     NSDictionary *result = SpliceKitLua_execute(
-        [NSString stringWithFormat:@"return load(%@)", [self luaQuote:code]]);
-    // If load() returned nil + error containing <eof>, it's incomplete
-    return ![result[@"result"] containsString:@"<eof>"] &&
-           ![result[@"error"] containsString:@"<eof>"] &&
-           ![result[@"output"] containsString:@"<eof>"];
+        [NSString stringWithFormat:@"local code = %@ .. '\\n'\n"
+             "if load('return ' .. code) then return end\n"
+             "local _, err = load(code)\nreturn err", [self luaQuote:code]]);
+    return ![result[@"result"] hasSuffix:@"<eof>"];
 }
 
 - (NSString *)luaQuote:(NSString *)s {
@@ -430,7 +437,7 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
     NSString *delim = @"[[";
     NSString *endDelim = @"]]";
     int level = 0;
-    while ([s containsString:endDelim]) {
+    while ([s containsString:endDelim] || [s hasSuffix:[endDelim substringToIndex:endDelim.length - 1]]) {
         level++;
         delim = [NSString stringWithFormat:@"[%@[", [@"" stringByPaddingToLength:level withString:@"=" startingAtIndex:0]];
         endDelim = [NSString stringWithFormat:@"]%@]", [@"" stringByPaddingToLength:level withString:@"=" startingAtIndex:0]];
@@ -476,6 +483,8 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
 - (BOOL)control:(NSControl *)control textView:(NSTextView *)textView doCommandBySelector:(SEL)commandSelector {
     if (commandSelector == @selector(cancelOperation:)) {
         if (self.multilineBuffer) {
+            self.submissionGeneration++;
+            self.checkingInput = NO;
             self.multilineBuffer = nil;
             self.inputField.placeholderString = @"sk.blade()  -- press Enter to execute";
             [self appendOutput:@"(multiline cancelled)\n"

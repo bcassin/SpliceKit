@@ -16,6 +16,10 @@
 // Called once from SpliceKit_appDidLaunch(). Safe to call multiple times (no-op).
 void SpliceKitLua_initialize(void);
 
+// Schedule plug-in discovery and initialization, then run auto/ scripts.
+// The loader still runs if the VM could not be created (native plug-ins).
+void SpliceKitLua_startScripts(dispatch_block_t loadPlugins);
+
 // Destroy and recreate the VM. All Lua state (variables, modules) is lost.
 // Returns NO for a nested call or if the VM could not be recreated.
 BOOL SpliceKitLua_reset(void);

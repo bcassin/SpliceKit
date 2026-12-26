@@ -3557,9 +3557,8 @@ static void SpliceKit_appDidLaunch(void) {
         SpliceKitLua_initialize();
     });
 
-    // Load plugins from ~/Library/Application Support/SpliceKit/plugins/
-    // Native plugins load independently of Lua — don't gate on Lua success.
-    SpliceKitPlugins_loadAll();
+    // Keep main free for RPCs from plug-in init and auto/ scripts.
+    SpliceKitLua_startScripts(^{ SpliceKitPlugins_loadAll(); });
 
     SpliceKit_log(@"SoundIsolation unhide: scheduling startup attempts");
     SpliceKit_scheduleSoundIsolationUnhideAttempt(0);

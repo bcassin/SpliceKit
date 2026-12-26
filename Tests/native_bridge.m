@@ -574,7 +574,7 @@ static void checkImportEvidence(NSDictionary *request) {
     active.event = a;
     missingDocumentSelector = YES;
     NSDictionary *unavailable = SpliceKit_handleRequest(@{@"method": @"fcpxml.import", @"params": next})[@"error"][@"data"];
-    CHECK([unavailable[@"importOK"] isEqual:@NO] && [unavailable[@"canUseFile"] isEqual:@NO]);
+    CHECK([unavailable[@"importOK"] isEqual:@NO] && [unavailable[@"canUseFile"] isEqual:@NO] && !unavailable[@"uncertain"]);
     missingDocumentSelector = NO;
     next[@"internal"] = @NO;
     CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
@@ -749,7 +749,9 @@ static void checkImports(void) {
     CHECK([SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[], destination)[@"status"] isEqual:@"accepted"]);
     CHECK(booleanTask.projects == 2 && !booleanTask.clips);
     timeoutMain = YES;
-    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && !lastImportURL);
+    NSDictionary *timeout = SpliceKit_handleRequest(@{@"method": @"fcpxml.import", @"params": internal})[@"error"][@"data"];
+    CHECK(timeout[@"uncertain"] == (__bridge id)kCFBooleanTrue && [timeout[@"importOK"] isEqual:@NO]);
+    CHECK(deferredMain && !timeout[@"canUseFile"] && !lastImportURL);
     timeoutMain = NO;
     deferredMain = nil;
     CHECK(imports == 7 && clipImports == 2);

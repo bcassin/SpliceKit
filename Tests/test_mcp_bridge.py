@@ -38,10 +38,14 @@ class BridgeTests(unittest.TestCase):
 
     def test_missing_result_and_failed_status_are_not_success(self):
         self.bridge.sock = self.sock
-        self.sock.recv.return_value = (
-            b'{"id":1}\n{"id":2,"result":{"status":"failed","message":"Failed to open file"}}\n'
-        )
-        self.assertIn("error", self.bridge.call("system.version"))
+        self.sock.recv.return_value = b'{"id":1}\n'
+        failure = self.bridge.call("system.version")
+        self.assertIn("Missing bridge result", failure["error"])
+        self.assertNotIn("uncertain", failure)
+        self.sock.close.assert_called_once()
+        self.assertIsNone(self.bridge.sock)
+        self.bridge.sock = Mock()
+        self.bridge.sock.recv.return_value = b'{"id":2,"result":{"status":"failed","message":"Failed to open file"}}\n'
         # A failed handoff keeps the native message but cannot prove nothing was imported.
         result = self.server.import_fcpxml("<fcpxml><asset-clip/></fcpxml>", internal=False)
         self.assertTrue(result.startswith("Error: Unconfirmed clips import. Check Final Cut Pro before retrying"))
@@ -56,7 +60,7 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(self.bridge.sock)
         self.assertEqual(self.bridge._buf, b"")
 
-    def test_only_lost_import_replies_are_uncertain_without_replay(self):
+    def test_lost_import_replies_are_uncertain_only_after_send_without_replay(self):
         ready = {"capabilities": dict.fromkeys(self.server._BOUND_IMPORT_FLAGS, True)}
         capture = {"status": "ok", "destinationToken": "Event-A"}
         docs = [{"xml": "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"}] * 2
@@ -88,6 +92,41 @@ class BridgeTests(unittest.TestCase):
                 expected = ["system.version", "fcpxml.captureImportDestination", "system.version"]
                 self.assertEqual(methods, expected if phase == "probe" else expected + ["fcpxml.import"])
                 sock.close.assert_called_once()
+
+    def test_import_uncertainty_preserves_prior_counts_and_skips_later_documents(self):
+        ready = {"capabilities": dict.fromkeys(self.server._BOUND_IMPORT_FLAGS, True)}
+        capture = {"status": "ok", "destinationToken": "Event-A"}
+        accepted = {"status": "accepted", "importOK": True, "importKind": "project", "destinationToken": "Event-A"}
+        imported = dict(accepted, status="imported", verifiedProjectCount=1)
+        docs = [{"xml": "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"}] * 4
+        timeout = {"code": -32000, "message": "Import timed out", "data": {"importOK": False, "uncertain": True}}
+        refusal = {"code": -32000, "message": "Event changed", "data": {"importOK": False}}
+        for envelope, uncertain in (({}, True), ({"error": timeout}, True), ({"error": refusal}, False)):
+            sock = Mock()
+            bridge = self.server.BridgeConnection()
+            bridge.sock = sock
+            replies = [ready, capture, ready, imported, ready, accepted, ready]
+            sock.recv.side_effect = [
+                json.dumps({"id": i, "result": result}).encode() + b"\n"
+                for i, result in enumerate(replies, 1)
+            ] + [json.dumps({"id": 8, **envelope}).encode() + b"\n"]
+            with self.subTest(envelope=envelope), patch.object(self.server, "bridge", bridge), \
+                    patch.object(self.server.otio_adapter, "convert", return_value=docs):
+                result = self.server.import_otio(path="collection.aaf")
+                self.assertIsInstance(result, self.server.FailedResult)
+                report = json.loads(result)
+                self.assertEqual((report["status"], report["failedIndex"], report["skippedIndices"]), ("partial", 2, [3]))
+                self.assertEqual((report["timelines_imported"], report["timelines_accepted"]), (1, 1))
+                self.assertEqual([row["status"] for row in report["details"]], ["imported", "accepted", "error", "skipped"])
+                self.assertIs(report.get("uncertain", False), uncertain)
+                self.assertIs(report["details"][2].get("uncertain", False), uncertain)
+                if uncertain:
+                    self.assertEqual(report["error"], report["details"][2]["error"])
+                    self.assertIn("Import timed out" if envelope else "Missing bridge result", report["error"])
+                methods = [json.loads(call.args[0])["method"] for call in sock.sendall.call_args_list]
+                self.assertEqual(methods, ["system.version", "fcpxml.captureImportDestination"]
+                                 + ["system.version", "fcpxml.import"] * 3)
+                self.assertEqual(sock.close.call_count, 0 if envelope else 1)
 
     def test_timed_gain_requires_explicit_support_and_confirmation(self):
         gain = 10 ** (-6 / 20)
