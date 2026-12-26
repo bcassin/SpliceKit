@@ -1681,6 +1681,21 @@ static void audioTests(void) {
             rbg_pollMixes(); return rebuilds() == 0 ? YES : FAILED;
         });
     });
+    test("an empty role UUID leaves the whole mute sample pending until the UUID returns", ^BOOL{
+        return muteCase(YES, ^BOOL{
+            FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+            FixtureRole *role = host.roleMap[@"dialogue"];
+            NSString *uid = role.uuid;
+            role.uuid = @""; ++gRBGen;
+            if (![busKeyOfClip(clip) isEqual:@""] || rbg_muteRead(rbm_root())) return FAILED;
+            group(^{ [host actionToggleEnabled:@[clip] error:nil]; });
+            if (rebuilds() != 0) return FAILED;
+            rbg_pollMixes(); if (rebuilds() != 0) return FAILED;
+            role.uuid = uid; ++gRBGen;
+            rbg_pollMixes(); if (rebuilds() != 1) return FAILED;
+            rbg_pollMixes(); return rebuilds() == 0 ? YES : FAILED;
+        });
+    });
     test("a mix whose on or off state cannot be read keeps the last known one until it can", ^BOOL{
         return muteCase(YES, ^BOOL{
             FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
@@ -1692,17 +1707,28 @@ static void audioTests(void) {
             rbg_pollMixes(); return rebuilds() == 0 ? YES : FAILED;
         });
     });
+    void (^postOffMain)(NSString *) = ^(NSString *name) {
+        dispatch_semaphore_t sent = dispatch_semaphore_create(0); NSUndoManager *manager = host.undoManager;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:name object:manager]; dispatch_semaphore_signal(sent); });
+        dispatch_semaphore_wait(sent, DISPATCH_TIME_FOREVER);
+    };
+    test("a queued project switch cannot consume an off-main undo while conversion is busy", ^BOOL{
+        return muteCase(YES, ^BOOL{
+            gRBNBusy = YES;
+            project(YES); host.playheadTime = start; host.isPlaying = YES;
+            switched(); // sample now and queue the second baseline before the undo arrives
+            disable(); postOffMain(NSUndoManagerDidUndoChangeNotification);
+            if (!drainMain() || rebuilds() != 0) return FAILED;
+            rbn_finish(@"done", NO); if (rebuilds() != 1) return FAILED;
+            rbg_pollMixes(); return rebuilds() == 0 ? YES : FAILED;
+        });
+    });
     test("an undo reported on another thread is handled on the main one", ^BOOL{
         return muteCase(YES, ^BOOL{
-            void (^post)(NSString *) = ^(NSString *name) {
-                dispatch_semaphore_t sent = dispatch_semaphore_create(0); NSUndoManager *manager = host.undoManager;
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                    [NSNotificationCenter.defaultCenter postNotificationName:name object:manager]; dispatch_semaphore_signal(sent); });
-                dispatch_semaphore_wait(sent, DISPATCH_TIME_FOREVER);
-            };
-            disable(); post(NSUndoManagerDidUndoChangeNotification);
+            disable(); postOffMain(NSUndoManagerDidUndoChangeNotification);
             if (gMutePending || !drainMain() || rebuilds() != 1) return FAILED;
-            gEnfPending = NO; post(NSUndoManagerDidCloseUndoGroupNotification);
+            gEnfPending = NO; postOffMain(NSUndoManagerDidCloseUndoGroupNotification);
             BOOL touched = gEnfPending || gMutePending; gEnfPending = YES;
             return !touched && drainMain() && rebuilds() == 0 ? YES : FAILED;
         });

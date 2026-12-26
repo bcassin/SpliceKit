@@ -286,6 +286,28 @@ static void hardwareTests(void) {
         [host.undoManager undo];
         return dialogue().gain == 0.5 && !host.undoManager.canUndo;
     });
+    surfaceTest("a repeated touch in a full button queue keeps the release before the new move", ^BOOL{
+        surfacePacket(0x90, 0x68, 127);
+        surfacePacket(0xe0, 6, 109);
+        surfacePacket(0x90, 0x69, 127);
+        if (dialogue().gain != 1 || !gEditDepth || !gMC[1].touch) return FAILED;
+        const uint8_t button[] = {0x90, 0x60, 127};
+        for (int i = 0; i < 2000; ++i) mc_bytes(button, sizeof button);
+        const uint8_t touches[] = {0x90, 0x68, 0, 0x90, 0x68, 127, 0x90, 0x68, 1};
+        mc_bytes(touches, sizeof touches);
+        if (gMCQ.count != 2002 || mc_touchOn(gMCQ[2000]) || !mc_touchOn(gMCQ[2001]) ||
+            ![gMCQ.lastObject isEqual:[NSData dataWithBytes:touches + 6 length:3]]) return FAILED;
+        mc_drain();
+        if (gEditDepth || gRRMoves.count || !gMC[0].touch || !gMC[1].touch || !host.undoManager.canUndo) return FAILED;
+        for (int i = 0; i < 2000; ++i) mc_bytes(button, sizeof button);
+        const uint8_t releases[] = {0x80, 0x68, 64, 0x90, 0x68, 0};
+        mc_bytes(releases, sizeof releases);
+        if (gMCQ.count != 2001 || ![gMCQ.lastObject isEqual:[NSData dataWithBytes:releases + 3 length:3]]) return FAILED;
+        mc_drain();
+        if (gMC[0].touch || !gMC[1].touch) return FAILED;
+        [host.undoManager undo];
+        return dialogue().gain == 0.5 && !host.undoManager.canUndo;
+    });
     surfaceTest("a mute nobody can read is shown as unknown, not as a dark lamp alone", ^BOOL{
         void (^poll)(void) = ^{ for (int i = 0; i < 12; ++i) rr_poll(); }; // the state is read at 2 Hz
         FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");

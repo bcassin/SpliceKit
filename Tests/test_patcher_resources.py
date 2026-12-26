@@ -40,14 +40,25 @@ class PatcherResourceTests(unittest.TestCase):
                 with self.subTest(symbol=symbol):
                     output.touch()
                     script = ("echo 'SpliceKit (for architecture arm64):'\necho _NSLog\n"
-                              f"echo 'SpliceKit (for architecture x86_64):'\necho {symbol}\n")
+                              f"echo 'SpliceKit (for architecture x86_64):'\necho {symbol}\necho {symbol}\n")
                     nm.write_text("#!/bin/sh\n" + ("exit 7\n" if symbol is None else script))
                     nm.chmod(0o755)
                     result = subprocess.run(["/bin/sh", "-c", check], cwd=temp, env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode == 0, symbol == "_NSLog", result.stderr)
                     self.assertEqual(output.exists(), symbol == "_NSLog")
                     if symbol != "_NSLog":
-                        self.assertIn(symbol or "cannot enumerate", result.stderr)
+                        self.assertEqual(result.stderr.count(symbol or "cannot enumerate"), 1, result.stderr)
+
+            # An empty result from a failed filter must not certify the binary.
+            output.touch()
+            nm.write_text("#!/bin/sh\necho _SpliceKitLua_executePluginFile\n")
+            awk = Path(temp) / "awk"
+            awk.write_text("#!/bin/sh\nexit 7\n")
+            awk.chmod(0o755)
+            result = subprocess.run(["/bin/sh", "-c", check], cwd=temp, env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot filter", result.stderr)
+            self.assertFalse(output.exists())
 
     def test_incremental_build_replaces_transcriber_sources_and_signs_the_bundled_binaries(self):
         with tempfile.TemporaryDirectory(prefix="SpliceKit resources ") as temp:

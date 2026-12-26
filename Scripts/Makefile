@@ -323,7 +323,11 @@ $(OUTPUT): $(OBJS) $(LUA_LIB) Sources | $(BUILD_DIR)
 		rm -f $(OUTPUT); \
 		exit 1; \
 	fi; \
-	undef="$$(printf '%s\n' "$$symbols" | awk '$$NF ~ /^_(SpliceKit|SKEdit|SKBatchSummary)/ {print $$NF}' | sort -u)"; \
+	if ! undef="$$(printf '%s\n' "$$symbols" | awk '$$NF ~ /^_(SpliceKit|SKEdit|SKBatchSummary)/ && !seen[$$NF]++ {print $$NF}')"; then \
+		echo "ERROR: cannot filter undefined symbols in $(OUTPUT)." >&2; \
+		rm -f $(OUTPUT); \
+		exit 1; \
+	fi; \
 	if [ -n "$$undef" ]; then \
 		echo "ERROR: undefined SpliceKit symbols in $(OUTPUT):" >&2; \
 		echo "$$undef" | sed 's/^/  /' >&2; \

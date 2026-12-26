@@ -14765,6 +14765,16 @@ static BOOL SpliceKit_writeGain(id channel, double value, SpliceKit_CMTime time,
     }
 }
 
+static id SpliceKit_gainChannelState(id channel) {
+    SEL state = NSSelectorFromString(@"channelState");
+    if (![channel respondsToSelector:state] ||
+        ![channel respondsToSelector:NSSelectorFromString(@"configureWithChannelState:")] ||
+        ![channel respondsToSelector:NSSelectorFromString(@"removeAllKeyframes:")]) return nil;
+    id saved = ((id (*)(id, SEL))objc_msgSend)(channel, state);
+    if (!saved || saved == channel) return nil;
+    return [saved conformsToProtocol:@protocol(NSCopying)] ? [saved copy] : saved;
+}
+
 // A curve contains interpolation and other state beyond its time/value pairs.
 // Capture the host's channelState before a replacement, never reconstruct the
 // original from samples. The independent key list lets us check restoration.
@@ -14777,13 +14787,8 @@ static NSDictionary *SpliceKit_captureGain(id channel) {
         NSArray *keys = SpliceKit_gainKeys(channel);
         if (!keys || !isfinite(gain)) return nil;
         if (!keys.count) return @{@"gain": @(gain), @"keys": keys};
-        SEL state = NSSelectorFromString(@"channelState");
-        if (![channel respondsToSelector:state] ||
-            ![channel respondsToSelector:NSSelectorFromString(@"configureWithChannelState:")] ||
-            ![channel respondsToSelector:NSSelectorFromString(@"removeAllKeyframes:")]) return nil;
-        id saved = ((id (*)(id, SEL))objc_msgSend)(channel, state);
-        if (!saved || saved == channel) return nil;
-        if ([saved conformsToProtocol:@protocol(NSCopying)]) saved = [saved copy];
+        id saved = SpliceKit_gainChannelState(channel);
+        if (!saved) return nil;
         return @{@"gain": @(gain), @"keys": keys, @"state": saved};
     } @catch (NSException *e) { return nil; }
 }
@@ -14900,7 +14905,12 @@ static BOOL SpliceKit_restoreTimedGain(id channel, NSDictionary *before, NSDicti
             }
             [remaining removeObjectIdenticalTo:key];
             expected = @{@"gain": observed[@"gain"], @"keys": remaining};
-            if (!matches(expected)) return NO;
+            if (!matches(expected)) {
+                // Removing the inserted key may also restore the indefinite-time sample.
+                if ([observed[@"gain"] isEqual:before[@"gain"]]) return NO;
+                expected = @{@"gain": before[@"gain"], @"keys": remaining};
+                if (!matches(expected)) return NO;
+            }
         }
         // configureWithChannelState: merges points. Skip it if removal
         // already restored the curve, and recheck after every callback.
@@ -15320,6 +15330,9 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *ses
     __block BOOL mayHaveWritten = NO;
     __block NSDictionary *observed = nil;
     BOOL (^current)(void) = ^BOOL{
+        // The first key needs state for readback. Probe before rechecking the
+        // selection, playhead and curve in case the getter runs a callback.
+        if (![before[@"keys"] count] && !SpliceKit_gainChannelState(channel)) return NO;
         if (SpliceKit_singleGainSelection(timeline) != clip || !attached()) return NO;
         if (saved) {
             if (session.ducking != saved || !saved.selected ||
@@ -15344,22 +15357,15 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *ses
         if (!snapshot || !attached()) return;
         if (![snapshot[@"gain"] isEqual:before[@"gain"]] &&
             !SpliceKit_gainEquals([snapshot[@"gain"] doubleValue], gain)) return;
-        // Keep even a damaged setter result for rollback, but never claim
-        // an unrelated curve that lacks our requested point.
-        CMTime wanted = CMTimeMakeWithEpoch(local.value, local.timescale, local.epoch);
-        for (NSDictionary *key in snapshot[@"keys"]) {
-            if (!CMTimeCompare([key[@"time"] CMTimeValue], wanted) &&
-                SpliceKit_gainEquals([key[@"gain"] doubleValue], gain)) {
-                observed = snapshot;
-                break;
-            }
-        }
+        // A callback inside the setter can edit other keys before this capture.
+        // Only an isolated change at the requested time belongs to us for recovery.
+        if (SpliceKit_gainPointMatches(before[@"keys"], snapshot[@"keys"], local, gain)) observed = snapshot;
     });
     if (!mayHaveWritten)
         return @{@"error": @"Volume operation refused or target changed before the setter. No point written."};
     double actual = NAN;
     @try {
-        if (wrote && SpliceKit_gainPointMatches(before[@"keys"], observed[@"keys"], local, gain) && attached())
+        if (wrote && observed && attached())
             actual = SpliceKit_checkedGain(channel, local);
         if (saved && wrote && SpliceKit_gainEquals(actual, gain)) {
             wrote = SKEditSameItems(SKEditSelection(timeline), @[clip]) &&

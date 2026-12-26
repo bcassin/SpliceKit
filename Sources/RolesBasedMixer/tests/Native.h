@@ -130,6 +130,7 @@ static NSString *fixtureNestedXML(NSString *inside) {
     return [NSString stringWithFormat:@"<fcpxml version='1.14'><resources>"
         "<format id='v' frameDuration='1/24s' width='1920' height='1080'/>"
         "<asset id='a' uid='asset' name='Clip'><media-rep kind='original-media' src='file:///Tone.wav'/></asset>"
+        "<asset id='picture' uid='video' hasVideo='1'><media-rep kind='original-media' src='file:///Picture.mov'/></asset>"
         "<effect id='p' uid='Compressor'/><effect id='q' uid='Limiter'/>"
         "<media id='m1' name='Roles'><sequence duration='10s' format='v'><spine>"
         "<ref-clip ref='m2' offset='0s' duration='10s'/></spine></sequence></media>"
@@ -1122,6 +1123,20 @@ static void nativeTests(void) {
             gRBNAudioOnlyRefs = [NSSet set];
             if (!fixtureBytesSame(edit(-1, -2, a, b), edit(-2, -1, a, b), NO, NO)) return FAILED;
             gRBNAudioOnlyRefs = [NSSet setWithObject:sound];
+            // The overlapping pictures sit on the same child lane. Only the
+            // parent storyline order determines which picture is visible.
+            for (NSString *parent in @[@"gap", @"asset-clip"]) {
+                NSString *(^branch)(int) = ^NSString *(int start) {
+                    NSString *ref = [parent isEqual:@"gap"] ? @"" : @" ref='a'";
+                    return [NSString stringWithFormat:@"<%@%@ duration='3s'>"
+                        "<video ref='picture' lane='1' offset='0s' start='%ds' duration='3s'/>"
+                        "</%@><asset-clip ref='a' duration='1s'/>", parent, ref, start, parent];
+                };
+                NSString *low = branch(0), *high = branch(5);
+                if (!fixtureBytesSame(edit(1, 2, low, high), edit(2, 1, low, high), NO, NO) ||
+                    !fixtureBytesSame(edit(1, 2, low, high), edit(4, 9, low, high), YES, NO)) return FAILED;
+            }
+            if (!fixtureBytesSame(edit(1, 2, a, b), edit(2, 1, a, b), YES, NO)) return FAILED;
             return fixtureBytesSame(edit(-1, -2, a, b), edit(-2, -1, a, b), YES, NO) && fixtureBytesSame(edit(-1, -2, a, b), edit(1, -1, a, b), NO, NO) &&
                 fixtureBytesSame(edit(1, 2, a, mixed), edit(2, 1, a, mixed), NO, NO);
         } @finally { gRBNAudioOnlyRefs = saved; }

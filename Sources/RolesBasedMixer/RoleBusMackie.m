@@ -416,6 +416,11 @@ static int mc_touchStrip(NSData *message) {
     return (type == 0x90 || type == 0x80) && b[1] >= 0x68 && b[1] <= 0x70 ? b[1] - 0x68 : -1;
 }
 
+static BOOL mc_touchOn(NSData *message) {
+    const uint8_t *b = message.bytes;
+    return message.length >= 3 && (b[0] & 0xF0) == 0x90 && b[2] > 0;
+}
+
 static void mc_push(NSData *message) {
     if (!gMCQ) {
         gMCQ = [NSMutableArray array];
@@ -428,16 +433,20 @@ static void mc_push(NSData *message) {
     if (gMCQ.count >= 2000) {
         // A lost release would leave the fader held, and its motor still. A
         // touch takes the place of the newest position or knob turn instead.
-        // With none left, it takes the place of an older touch of the same
-        // strip. The last two stay, so that a release still ends its move when
-        // the fader is touched again. The nine strips add 18 notes at most.
+        // With only buttons left, keep the last two distinct states per strip.
+        // A repeated press must not evict the release that ended the old move.
+        // The nine strips add 18 notes at most.
         int strip = mc_touchStrip(message);
         if (strip < 0) return;
         NSUInteger drop = NSNotFound, older = NSNotFound, touches = 0;
         for (NSUInteger i = gMCQ.count; i-- && drop == NSNotFound;) {
             uint8_t queued = *(const uint8_t *)gMCQ[i].bytes & 0xF0;
             if (queued == 0xE0 || queued == 0xB0) drop = i;
-            else if (mc_touchStrip(gMCQ[i]) == strip && ++touches == 2) older = i;
+            else if (mc_touchStrip(gMCQ[i]) == strip) {
+                touches++;
+                if (touches == 1 && mc_touchOn(gMCQ[i]) == mc_touchOn(message)) drop = i;
+                else if (touches == 2) older = i;
+            }
         }
         if (drop == NSNotFound) drop = older;
         if (drop != NSNotFound) [gMCQ removeObjectAtIndex:drop];

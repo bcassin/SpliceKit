@@ -344,18 +344,23 @@ static void rbn_canonSorted(NSXMLElement *e, NSDictionary *sig, NSMutableString 
 typedef RBNTime (^RBNMap)(RBNTime);
 static NSSet *gRBNAudioOnlyRefs;      // in-app route: audio-only sources (their lane number is not part of the check, only above/below)
 static NSString *rbn_timeKey(NSString *v) { return rbn2_validTime(v) ? rbn_fmt(rbn_parse(v)) : v ?: @"-"; }
+// Gaps and transitions supply no sound themselves, but can carry connected
+// pictures. Only relax the lane if the entire branch is known to be sound.
 static BOOL rbn_audioOnly(NSXMLElement *e, NSDictionary *sig) {
-    if (![e.name isEqualToString:@"spine"]) {
-        NSString *ref = rbn_attr(e, @"ref");
-        return ref && [gRBNAudioOnlyRefs containsObject:sig[ref] ?: ref];
+    NSMutableArray *branch = [NSMutableArray arrayWithObject:e];
+    rbn_walk(e, branch);
+    BOOL hasAudio = NO;
+    for (NSXMLElement *item in branch) {
+        if ([@[@"spine", @"gap", @"transition"] containsObject:item.name]) continue;
+        if ([@[@"asset-clip", @"audio"] containsObject:item.name]) {
+            NSString *ref = rbn_attr(item, @"ref");
+            if (!ref.length || !sig[ref] || ![gRBNAudioOnlyRefs containsObject:sig[ref]]) return NO;
+            hasAudio = YES;
+        } else if (item == e || rbn_isItem(item) || rbn_attr(item, @"lane") ||
+                   [@[@"video", @"clip", @"ref-clip", @"sync-clip", @"mc-clip", @"title",
+                      @"audition", @"caption"] containsObject:item.name]) return NO;
     }
-    BOOL audio = NO; // a storyline is, when every clip in it is
-    for (NSXMLNode *n in e.children) {
-        if (n.kind != NSXMLElementKind || [@[@"gap", @"transition"] containsObject:n.name]) continue;
-        if (!rbn_audioOnly((NSXMLElement *)n, sig)) return NO;
-        audio = YES;
-    }
-    return audio;
+    return hasAudio;
 }
 static NSString *rbn_laneKey(NSXMLElement *e, NSDictionary *sig) {
     NSString *lane = rbn_attr(e, @"lane") ?: @"0";

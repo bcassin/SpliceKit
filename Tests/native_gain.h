@@ -207,9 +207,21 @@ static void checkGainPreservation(void) {
     for (NSString *fault in @[@"drop", @"change", @"extra", @"throw", @"read"]) {
         clip.timedFault = fault;
         NSDictionary *failure = SpliceKit_handleRequest(request)[@"error"][@"data"];
-        CHECK(failure[@"partial"] == (__bridge id)kCFBooleanFalse && [failure[@"status"] isEqual:@"error"]);
+        BOOL ambiguous = [@[@"drop", @"change", @"extra"] containsObject:fault];
+        CHECK([failure[@"partial"] isEqual:@(ambiguous)] && [failure[@"uncertain"] isEqual:@(ambiguous)]);
+        CHECK([failure[@"status"] isEqual:ambiguous ? @"partial" : @"error"]);
         CHECK([failure[@"clipHandle"] isEqual:params[@"clipHandle"]] && !failure[@"keyframeVerified"]);
-        CHECK([original isEqual:clip.channelState] && !clip.staticWrites && !clip.operationDepth);
+        CHECK(!clip.staticWrites && !clip.operationDepth);
+        if (ambiguous) {
+            // The same changes could have come from another editor callback.
+            NSMutableDictionary *expected = [original[@"points"] mutableCopy];
+            expected[@6] = @0.125;
+            if ([fault isEqual:@"drop"]) [expected removeObjectForKey:@5];
+            if ([fault isEqual:@"change"]) expected[@5] = @0.625;
+            if ([fault isEqual:@"extra"]) expected[@11] = @0.5;
+            CHECK([clip.points isEqual:expected]);
+            clip.points = [original[@"points"] mutableCopy];
+        } else CHECK([original isEqual:clip.channelState]);
     }
     CHECK(clip.timedWrites == 5);
     clip.missingState = YES;
@@ -229,14 +241,18 @@ static void checkGainPreservation(void) {
     project.playhead = (SpliceKit_CMTime){2, 1, 1, 0};
     CHECK(SpliceKit_handleInspectorSet(params)[@"volumeCurveVerified"] == (__bridge id)kCFBooleanTrue);
     CHECK([clip.points isEqual:@{@5:@1, @6:@0.125, @7:@0.125}]);
-    puts("PASS timed insert and update preserve neighbors and recover lost, changed, extra and late-failure keys");
+    puts("PASS timed recovery rolls back isolated failures and leaves ambiguous curve changes intact");
 
-    clip.timedFault = @"drop";
+    // A failed read after replacing only the existing key permits recovery,
+    // but the host can still refuse to restore the original state.
+    clip.timedFault = @"read";
     clip.rejectRestore = YES;
-    NSDictionary *partial = SpliceKit_handleRequest(request)[@"error"][@"data"];
+    NSMutableDictionary *replacement = [params mutableCopy];
+    replacement[@"value"] = @0.375;
+    NSDictionary *partial = SpliceKit_handleRequest(@{@"method":@"inspector.set", @"params":replacement})[@"error"][@"data"];
     CHECK(partial[@"partial"] == (__bridge id)kCFBooleanTrue && [partial[@"status"] isEqual:@"partial"]);
     CHECK([partial[@"localTime"][@"seconds"] isEqual:@7] && !partial[@"keyframeVerified"]);
-    CHECK([clip.points isEqual:@{@6:@0.125, @7:@0.125}] && !clip.staticWrites && !clip.operationDepth);
+    CHECK([clip.points isEqual:@{@5:@1, @6:@0.125, @7:@0.375}] && !clip.staticWrites && !clip.operationDepth);
     puts("PASS a failed timed recovery reports the affected clip and time without a constant setter");
 
     clip = gainClip(@"Music");
@@ -306,8 +322,19 @@ static GainLaneClip *gainLaneClip(NSInteger lane, NSInteger start) {
 @interface GainRecoveryClip : GainLaneClip
 @property (copy) dispatch_block_t nextCount, nextEnd, afterRemoval, afterSetter, afterConfiguration;
 @property NSUInteger configurations, setterCalls;
+@property (copy) NSString *hiddenSelector;
+@property (strong) NSNumber *gainAfterRemoval;
 @end
 @implementation GainRecoveryClip
+- (BOOL)respondsToSelector:(SEL)selector {
+    if (_hiddenSelector && [_hiddenSelector isEqual:NSStringFromSelector(selector)]) return NO;
+    return [super respondsToSelector:selector];
+}
+- (BOOL)removeKeyframeAtTime:(CMTime)time {
+    if (![super removeKeyframeAtTime:time]) return NO;
+    if (self.gainAfterRemoval) self.gain = self.gainAfterRemoval.doubleValue;
+    return YES;
+}
 - (NSInteger)keyframeCount {
     NSInteger sampled = [super keyframeCount];
     dispatch_block_t callback = self.nextCount;
@@ -601,7 +628,34 @@ static void checkConstantInspectorOwnership(void) {
 
 static void checkInspectorOperationGuard(void) {
     checkConstantInspectorOwnership();
-    for (NSString *change in @[@"stack", @"channel", @"point", @"overwrite", @"recovery", @"selection"]) {
+    NSDictionary *timed = @{@"property":@"volume", @"value":@0.5, @"atPlayhead":@YES};
+    for (NSString *missing in @[@"", @"channelState", @"configureWithChannelState:", @"removeAllKeyframes:", @"keyframeCount",
+                                @"getFirstKeyframeTime:curveDoubleValue:", @"getKeyframeAfterTime:time:curveDoubleValue:"]) {
+        GainRecoveryClip *clip = gainRecoveryClip();
+        [clip.points removeAllObjects];
+        gainProject(@[clip]).selectedItems = @[clip];
+        clip.missingState = !missing.length;
+        clip.hiddenSelector = missing;
+        CHECK(SpliceKit_handleInspectorSet(timed)[@"error"]);
+        CHECK(!clip.setterCalls && !clip.timedWrites && !clip.staticWrites && !clip.points.count &&
+              !clip.operationDepth && !clip.removals && !clip.configurations);
+    }
+    puts("PASS a flat channel must support first-key verification before any setter runs");
+    {
+        GainRecoveryClip *clip = gainRecoveryClip();
+        gainProject(@[clip]).selectedItems = @[clip];
+        NSDictionary *before = clip.channelState;
+        __weak GainRecoveryClip *target = clip;
+        clip.afterSetter = ^{ target.gain = 0.5; };
+        clip.gainAfterRemoval = before[@"gain"];
+        clip.failingEnds = 1;
+        NSDictionary *response = SpliceKit_handleInspectorSet(timed);
+        CHECK(response[@"error"] && [response[@"partial"] isEqual:@NO] && [response[@"uncertain"] isEqual:@NO]);
+        CHECK([clip.channelState isEqual:before] && clip.timedWrites == 1 && !clip.staticWrites &&
+              !clip.configurations && !clip.operationDepth);
+    }
+    puts("PASS removing the inserted key can restore the original indefinite-time gain");
+    for (NSString *change in @[@"stack", @"channel", @"point", @"afterSetter", @"overwrite", @"recovery", @"selection"]) {
         GainRecoveryClip *clip = gainRecoveryClip(), *replacement = gainRecoveryClip();
         replacement.points[@9] = @0.875;
         NSDictionary *replacementCurve = replacement.channelState;
@@ -610,6 +664,7 @@ static void checkInspectorOperationGuard(void) {
         NSDictionary *before = clip.channelState;
         __weak GainRecoveryClip *target = clip;
         __weak GainTimeline *editor = host;
+        if ([change isEqual:@"afterSetter"]) clip.afterSetter = ^{ target.points[@9] = @0.75; };
         clip.nextEnd = ^{
             if ([change isEqual:@"stack"]) target.audio = replacement;
             if ([change isEqual:@"channel"]) target.replacementLevel = replacement;
@@ -618,7 +673,7 @@ static void checkInspectorOperationGuard(void) {
             if ([change isEqual:@"recovery"]) target.duringBegin = ^{ target.points[@9] = @0.75; };
             if ([change isEqual:@"selection"] || [change isEqual:@"recovery"]) editor.selectedItems = @[replacement];
         };
-        NSDictionary *response = SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@0.5, @"atPlayhead":@YES});
+        NSDictionary *response = SpliceKit_handleInspectorSet(timed);
         CHECK(response[@"error"] && !response[@"keyframeVerified"] && !response[@"volumeCurveVerified"]);
         CHECK(clip.timedWrites == 1 && !clip.staticWrites && !clip.operationDepth);
         if ([change isEqual:@"selection"]) {
@@ -628,7 +683,7 @@ static void checkInspectorOperationGuard(void) {
             CHECK([response[@"uncertain"] isEqual:@YES] && ![response[@"error"] containsString:@"Original curve verified"]);
             NSMutableDictionary *expected = [before[@"points"] mutableCopy];
             expected[@6] = [change isEqual:@"overwrite"] ? @0.625 : @0.5;
-            if ([change isEqual:@"point"] || [change isEqual:@"recovery"]) expected[@9] = @0.75;
+            if ([@[@"point", @"afterSetter", @"recovery"] containsObject:change]) expected[@9] = @0.75;
             CHECK([clip.points isEqual:expected] && !clip.removals && !clip.configurations);
         }
         CHECK(!replacement.setterCalls && !replacement.removals && !replacement.configurations);
@@ -969,11 +1024,12 @@ static void checkDuckingGuards(void) {
     music.timedFault = @"drop";
     point[@"value"] = @0.25;
     NSDictionary *failed = SpliceKit_handleRequest(request)[@"error"][@"data"];
-    CHECK([failed[@"partial"] isEqual:@NO] && [music.channelState isEqual:written] && music.timedWrites == 4);
+    CHECK([failed[@"partial"] isEqual:@YES] && [failed[@"uncertain"] isEqual:@YES] && music.timedWrites == 4);
+    CHECK([music.points isEqual:@{@5:@1, @6:@0.125, @7:@0.25}]);
     music.timedFault = nil;
     CHECK(SpliceKit_handleRequest(request)[@"error"] && music.timedWrites == 4);
-    CHECK(!music.operationDepth && !music.staticWrites && [written isEqual:music.channelState]);
-    puts("PASS a failed guarded replacement restores every earlier point and cannot resume without a new selection");
+    CHECK(!music.operationDepth && !music.staticWrites && [music.points isEqual:@{@5:@1, @6:@0.125, @7:@0.25}]);
+    puts("PASS an ambiguous guarded replacement leaves the curve untouched and requires a new selection");
 }
 
 @interface GainSkimTimeline : GainTimeline
