@@ -16,6 +16,7 @@ MODULE_CACHE_DIR = $(BUILD_DIR)/ModuleCache
 OBJC_FLAGS = -fobjc-arc -fmodules -fmodules-cache-path="$(abspath $(MODULE_CACHE_DIR))"
 OBJCXX_FLAGS = $(OBJC_FLAGS) -std=c++17
 DEBUG_FLAGS = -g
+WARNING_FLAGS ?= -Werror
 LINKER_FLAGS = -undefined dynamic_lookup -dynamiclib
 CPP_LIBS = -lc++
 INSTALL_NAME = -install_name @rpath/SpliceKit.framework/Versions/A/SpliceKit
@@ -305,11 +306,11 @@ $(BUILD_DIR)/obj/SpliceKitURLImport.o: Sources/SpliceKitTaskOutput.h
 $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitWindowCapture.o: Sources/SpliceKitWindowCapture.h
 
 $(BUILD_DIR)/obj/%.o: Sources/%.m Sources/SpliceKit.h $(VERSION_FILE) | $(BUILD_DIR)/obj
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(DEBUG_FLAGS) $(VERSION_DEFINE) \
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(DEBUG_FLAGS) $(WARNING_FLAGS) $(VERSION_DEFINE) \
 		-I Sources -I $(LUA_DIR) -c $< -o $@
 
 $(BUILD_DIR)/obj/%.o: Sources/%.mm Sources/SpliceKit.h $(VERSION_FILE) | $(BUILD_DIR)/obj
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJCXX_FLAGS) $(DEBUG_FLAGS) $(VERSION_DEFINE) \
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJCXX_FLAGS) $(DEBUG_FLAGS) $(WARNING_FLAGS) $(VERSION_DEFINE) \
 		-I Sources -I $(LUA_DIR) -c $< -o $@
 
 $(OUTPUT): $(OBJS) $(LUA_LIB) Sources | $(BUILD_DIR)
