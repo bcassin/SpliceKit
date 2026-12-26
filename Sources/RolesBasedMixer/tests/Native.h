@@ -123,22 +123,25 @@ static FixtureCopyTask *fixtureTask;
 static id fixturePrepare(id cls, SEL sel, id move, id to, id options, BOOL copy, BOOL snap, BOOL ml, id *err) {
     return fixtureTask;
 }
-// Exported project -> outer compound -> inner edit. Exercise the actual
-// document comparison and final result, independent of the host exporter.
-static NSXMLDocument *fixtureNestedExport(void) {
-    NSString *xml = @"<fcpxml version='1.14'><resources>"
+// Exported project -> outer compound -> inner edit of one clip, around what
+// that clip contains. Exercise the actual document comparison and final
+// result, independent of the host exporter.
+static NSString *fixtureNestedXML(NSString *inside) {
+    return [NSString stringWithFormat:@"<fcpxml version='1.14'><resources>"
         "<format id='v' frameDuration='1/24s' width='1920' height='1080'/>"
         "<asset id='a' uid='asset' name='Clip'><media-rep kind='original-media' src='file:///Tone.wav'/></asset>"
         "<effect id='p' uid='Compressor'/><effect id='q' uid='Limiter'/>"
         "<media id='m1' name='Roles'><sequence duration='10s' format='v'><spine>"
         "<ref-clip ref='m2' offset='0s' duration='10s'/></spine></sequence></media>"
         "<media id='m2' name='Edit'><sequence duration='10s' format='v'><spine>"
-        "<asset-clip ref='a' name='Clip' offset='0s' duration='10s'><adjust-volume amount='-3dB'/>"
-        "<filter-audio ref='p'/><filter-audio ref='q'/>"
+        "<asset-clip ref='a' name='Clip' offset='0s' duration='10s'>%@"
         "</asset-clip></spine></sequence></media></resources>"
         "<library><event><project><sequence duration='10s' format='v' audioLayout='stereo' audioRate='48k'>"
         "<spine><ref-clip ref='m1' offset='0s' duration='10s'/></spine>"
-        "</sequence></project></event></library></fcpxml>";
+        "</sequence></project></event></library></fcpxml>", inside];
+}
+static NSXMLDocument *fixtureNestedExport(void) {
+    NSString *xml = fixtureNestedXML(@"<adjust-volume amount='-3dB'/><filter-audio ref='p'/><filter-audio ref='q'/>");
     NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:xml options:0 error:nil];
     NSXMLElement *res = rbn_child(doc.rootElement, @"resources");
     gRBN2OrigSeq = [[[doc nodesForXPath:@"//media[@id='m2']/sequence" error:nil] firstObject] copy];
@@ -171,6 +174,27 @@ static BOOL fixtureReadsSame(NSString *before, NSString *after, BOOL same) {
     };
     NSString *a = nested(before), *b = nested(after);
     return a && b && [a isEqual:b] == same ? YES : FAILED;
+}
+// The same export from its bytes, as the production reader gets it.
+static NSXMLDocument *fixtureReadXML(NSString *xml) {
+    return [[NSXMLDocument alloc] initWithData:[xml dataUsingEncoding:NSUTF8StringEncoding] options:NSXMLNodePreserveAll error:nil];
+}
+static void fixtureTakeOriginal(NSString *inside) {
+    NSXMLDocument *doc = fixtureReadXML(fixtureNestedXML(inside));
+    NSXMLElement *res = rbn_child(doc.rootElement, @"resources");
+    gRBN2OrigSeq = [[doc nodesForXPath:@"//media[@id='m2']/sequence" error:nil] firstObject];
+    gRBN2OrigSig = rbn_idsig(res); gRBN2Format = rbn2_format(gRBN2OrigSeq, res);
+}
+// Whether the clip's contents read as the same edit in two exports. `nested`
+// asks that of the compound clip around it too, where a lane keeps its number.
+static BOOL fixtureBytesSame(NSString *before, NSString *after, BOOL same, BOOL nested) {
+    fixtureTakeOriginal(before);
+    NSXMLDocument *doc = fixtureReadXML(fixtureNestedXML(after));
+    NSString *a = gRBN2OrigSig[@"m2"], *b = rbn_idsig(rbn_child(doc.rootElement, @"resources"))[@"m2"];
+    if (!a || !b || (nested && [a isEqual:b] != same) || !fixtureExportStatus(doc, same)) return FAILED;
+    BOOL verified = NO, differs = NO; // refused by the comparison, not by the document
+    rbn2_checkDocument(doc, @"Edit", &verified, &differs);
+    return verified == same && differs != same ? YES : FAILED;
 }
 // Final Cut's exporter, as far as the delayed check uses it. Without a block
 // there is no export task, as when the class is missing.
@@ -1049,6 +1073,99 @@ static void nativeTests(void) {
         for (NSArray *c in cases) if (!fixtureReadsSame(c[0], c[1], [c[2] boolValue])) return FAILED;
         return YES;
     });
+    test("a title or note that is one literal space differs from an empty one in the bytes of a real export", ^BOOL{
+        NSString *title = @"<title name='Name' lane='1' offset='1s' duration='2s'><text>%@</text><text-style-def id='ts1'><text-style fontSize='90'/></text-style-def></title>";
+        NSString *(^titled)(NSString *) = ^(NSString *text) { return [NSString stringWithFormat:title, text]; };
+        NSString *(^run)(NSString *) = ^(NSString *text) { return titled([NSString stringWithFormat:@"<text-style ref='ts1'>%@</text-style>", text]); };
+        // An attribute with the characters that end a tag or an attribute.
+        NSString *(^font)(NSString *) = ^(NSString *text) { return titled([NSString stringWithFormat:@"<text-style ref='ts1' font='5&quot; &gt; &apos;Mono&apos;/&gt;'>%@</text-style>", text]); };
+        NSString *(^middle)(NSString *) = ^(NSString *text) {
+            return titled([NSString stringWithFormat:@"<text-style ref='ts1'>A</text-style><text-style ref='ts1'>%@</text-style><text-style ref='ts1'>B</text-style>", text]); };
+        NSArray *cases = @[
+            @[run(@" "), run(@""), @NO], @[run(@""), run(@" "), @NO], @[run(@" "), run(@" "), @YES], @[run(@""), run(@""), @YES],
+            @[run(@" "), run(@"  "), @NO], @[run(@" "), run(@"\n"), @NO], @[run(@" "), run(@"\t"), @NO], @[run(@"\n"), run(@"\n"), @YES],
+            @[run(@" "), run(@"&#32;"), @YES], @[run(@"&#32;"), run(@" "), @YES], @[run(@"&#32;"), run(@""), @NO], @[run(@" "), run(@"&#160;"), @NO],
+            @[run(@""), titled(@"<text-style ref='ts1'/>"), @YES], @[run(@" "), titled(@"<text-style ref='ts1'/>"), @NO],
+            @[font(@" "), font(@""), @NO], @[font(@" "), font(@" "), @YES], @[font(@""), font(@""), @YES],
+            @[middle(@" "), middle(@""), @NO], @[middle(@" "), middle(@" "), @YES],
+            @[titled(@" "), titled(@""), @NO], @[titled(@" "), titled(@" "), @YES],
+            @[@"<note> </note>", @"<note></note>", @NO], @[@"<note> </note>", @"<note> </note>", @YES], @[@"<note/>", @"<note></note>", @YES],
+            // Indentation around elements is still only layout.
+            @[run(@" "), titled(@"\n    <text-style ref='ts1'> </text-style>\n  "), @YES], @[run(@" "), titled(@"\n    <text-style ref='ts1'></text-style>\n  "), @NO],
+            @[run(@" "), [run(@" ") stringByReplacingOccurrencesOfString:@"><" withString:@">\n  <"], @YES],
+        ];
+        for (NSArray *c in cases) if (!fixtureBytesSame(c[0], c[1], [c[2] boolValue], YES)) return FAILED;
+        return YES;
+    });
+    test("connected storylines keep which one covers the other, whatever numbers their lanes have", ^BOOL{
+        // They overlap from 2 s to 4 s. The clips inside have no lane of their own.
+        NSString *(^edit)(int, int, NSString *, NSString *) = ^(int low, int high, NSString *a, NSString *b) {
+            return [NSString stringWithFormat:@"<spine lane='%d' offset='1s'>%@</spine><spine lane='%d' offset='2s'>%@</spine>", low, a, high, b]; };
+        for (NSString *offset in @[@"", @" offset='0s'"]) for (NSString *around in @[@"%@", @"<clip name='Over' lane='1' offset='0s' duration='9s'>%@</clip>"]) {
+            NSString *(^lanes)(int, int) = ^(int low, int high) {
+                NSString *a = [NSString stringWithFormat:@"<clip name='Low'%@ duration='3s'/>", offset], *b = [NSString stringWithFormat:@"<clip name='High'%@ duration='3s'/>", offset];
+                return [around stringByReplacingOccurrencesOfString:@"%@" withString:edit(low, high, a, b)]; };
+            if (!fixtureBytesSame(lanes(1, 2), lanes(1, 2), YES, YES)) return FAILED;
+            // Taking the mix clips out can renumber the lanes in order, on either side.
+            if (!fixtureBytesSame(lanes(1, 2), lanes(4, 9), YES, NO) || !fixtureBytesSame(lanes(1, 3), lanes(1, 2), YES, NO) ||
+                !fixtureBytesSame(lanes(-5, -3), lanes(-2, -1), YES, NO) || !fixtureBytesSame(lanes(-3, 5), lanes(-1, 1), YES, NO)) return FAILED;
+            if (!fixtureBytesSame(lanes(1, 2), lanes(2, 1), NO, NO) || !fixtureBytesSame(lanes(-2, -1), lanes(-1, -2), NO, NO) ||
+                !fixtureBytesSame(lanes(1, 2), lanes(9, 4), NO, NO) || !fixtureBytesSame(lanes(1, 2), lanes(-1, 1), NO, NO)) return FAILED;
+        }
+        // Final Cut may re-sort storylines that hold only sound. Above or below still counts.
+        NSSet *saved = gRBNAudioOnlyRefs;
+        @try {
+            fixtureTakeOriginal(@"");
+            NSString *sound = gRBN2OrigSig[@"a"]; if (!sound) return FAILED;
+            NSString *a = @"<asset-clip ref='a' name='Low' duration='3s'/>", *b = @"<gap duration='1s'/><asset-clip ref='a' name='High' duration='2s'/>";
+            NSString *mixed = [b stringByAppendingString:@"<clip name='Picture' duration='1s'/>"];
+            gRBNAudioOnlyRefs = [NSSet set];
+            if (!fixtureBytesSame(edit(-1, -2, a, b), edit(-2, -1, a, b), NO, NO)) return FAILED;
+            gRBNAudioOnlyRefs = [NSSet setWithObject:sound];
+            return fixtureBytesSame(edit(-1, -2, a, b), edit(-2, -1, a, b), YES, NO) && fixtureBytesSame(edit(-1, -2, a, b), edit(1, -1, a, b), NO, NO) &&
+                fixtureBytesSame(edit(1, 2, a, mixed), edit(2, 1, a, mixed), NO, NO);
+        } @finally { gRBNAudioOnlyRefs = saved; }
+    });
+    test("an ID shared by two titles, or by a title and a resource, is refused before the styles are renamed", ^BOOL{
+        NSString *title = @"<title name='%@' lane='1' offset='%ds' duration='2s'><text><text-style ref='%@'>Text</text-style></text>"
+                           "<text-style-def id='%@'><text-style fontSize='%d'/></text-style-def></title>";
+        NSString *(^two)(NSString *, NSString *) = ^(NSString *a, NSString *b) {
+            return [[NSString stringWithFormat:title, @"Big", 1, a, a, 90] stringByAppendingFormat:title, @"Small", 4, b, b, 30]; };
+        // {IDs in the copy, accepted}: Final Cut may number every style again, each with its own ID.
+        NSArray *cases = @[@[two(@"ts1", @"ts2"), @YES], @[two(@"ts2", @"ts1"), @YES], @[two(@"ts7", @"ts31"), @YES],
+                           @[two(@"ts1", @"ts1"), @NO], @[two(@"ts1", @"a"), @NO], @[two(@"m1", @"ts2"), @NO], @[two(@"v", @"v"), @NO], @[two(@"ts1", @""), @NO]];
+        for (NSArray *c in cases) {
+            BOOL same = [c[1] boolValue], verified = NO, differs = NO;
+            fixtureTakeOriginal(two(@"ts1", @"ts2"));
+            NSXMLDocument *doc = fixtureReadXML(fixtureNestedXML(c[0]));
+            if (!doc || (rbn2_projectSequence(doc) != nil) != same || !fixtureExportStatus(doc, same)) return FAILED;
+            rbn2_checkDocument(doc, @"Edit", &verified, &differs);
+            if (verified != same || differs) return FAILED;
+        }
+        // A title inside another compound clip counts as well.
+        NSString *xml = fixtureNestedXML(two(@"ts1", @"ts2"));
+        for (NSString *uid in @[@"ts3", @"ts2", @"q"]) {
+            NSString *media = [NSString stringWithFormat:@"<media id='n' uid='Nested'><sequence format='v' duration='10s'><spine>%@</spine></sequence></media></resources>",
+                [NSString stringWithFormat:title, @"Inner", 0, uid, uid, 50]];
+            if (!fixtureExportStatus(fixtureReadXML([xml stringByReplacingOccurrencesOfString:@"</resources>" withString:media]), [uid isEqual:@"ts3"])) return FAILED;
+        }
+        return YES;
+    });
+    test("one frame rate written two ways is one format on the output and in both compounds", ^BOOL{
+        // {frame duration, width, same format}
+        NSArray *cases = @[@[@"100/2400s", @"1920", @YES], @[@"2/48s", @"1920", @YES], @[@"100/2400s", @"1280", @NO],
+                           @[@"1001/24000s", @"1920", @NO], @[@"1/25s", @"1920", @NO], @[@"1/0s", @"1920", @NO], @[@"", @"1920", @NO]];
+        for (NSArray *c in cases) for (int i = 0; i < 4; ++i) {
+            NSXMLDocument *doc = fixtureNestedExport();
+            NSXMLElement *res = rbn_child(doc.rootElement, @"resources");
+            NSArray *sequences = [doc nodesForXPath:@"//sequence" error:nil];
+            if (sequences.count != 3) return FAILED;
+            [res addChild:rbn_el(@"format", @{@"id":@"w", @"frameDuration":c[0], @"width":c[1], @"height":@"1080"})];
+            for (int j = 0; j < 3; ++j) if (i == j || i == 3) rbn_set(sequences[j], @"format", @"w");
+            if (!fixtureExportStatus(doc, [c[2] boolValue])) return FAILED;
+        }
+        return YES;
+    });
     test("Native Mix reads a time only where FCPXML keeps one, never in a name or a value", ^BOOL{
         NSArray *cases = @[
             @[@"<keyword start='0s' duration='5s' value='1S'/>", @"<keyword start='0s' duration='5s' value='2/2s'/>", @NO],
@@ -1228,8 +1345,10 @@ static void nativeTests(void) {
                 "<library><event><project><sequence duration='10s' format='v'><spine><ref-clip ref='m' offset='0s' duration='10s'><audio-role-source role='dialogue' active='%@'/></ref-clip></spine></sequence></project></event></library></fcpxml>", inner, amount, active]; };
         NSString *good = exported(@"-3dB", @"Native Edit", @"0"), *unsettled = exported(@"-6dB", @"Native Edit", @"0");
         NSString *nesting = exported(@"-3dB", @"Other Edit", @"0"), *wrapper = exported(@"-3dB", @"Native Edit", @"1");
-        enum { NOTHING, MARKER, LIBRARY, LIBRARY_FIRST };
-        // {exports in order (the last repeats), what changes, expected exports, verified, text in the result}
+        // The last two change during the export itself.
+        enum { NOTHING, MARKER, LIBRARY, LIBRARY_FIRST, MARKER_NOW, LIBRARY_NOW };
+        // {exports in order (the last repeats), what changes, expected exports, verified, text in the result,
+        //  FCPXML 1.N to ask for first (none: only the saved choice)}
         NSArray *cases = @[
             @[@[good], @(NOTHING), @1, @YES, @"Created"], @[@[unsettled, good], @(NOTHING), @2, @YES, @"Created"],
             @[@[unsettled, unsettled, unsettled, good], @(NOTHING), @4, @YES, @"Created"], @[@[unsettled], @(NOTHING), @4, @NO, @"clip(s) differ"],
@@ -1237,7 +1356,12 @@ static void nativeTests(void) {
             @[@[good], @(LIBRARY_FIRST), @0, @NO, @"could not be confirmed"],
             @[@[@"", good], @(NOTHING), @1, @NO, @"Could not export"], @[@[nesting, good], @(NOTHING), @1, @NO, @"not one compound"],
             @[@[wrapper, good], @(NOTHING), @1, @NO, @"audio processing, routing"],
+            // The saved choice is tried after a refusal, unless the copy was lost meanwhile.
+            @[@[good], @(NOTHING), @1, @YES, @"Created", @14], @[@[@"", good], @(NOTHING), @2, @YES, @"Created", @14],
+            @[@[@""], @(NOTHING), @2, @NO, @"Could not export", @14],
+            @[@[@"", good], @(MARKER_NOW), @1, @NO, @"could not be confirmed", @14], @[@[@"", good], @(LIBRARY_NOW), @1, @NO, @"could not be confirmed", @14],
         ];
+        int newest = gRBNNewest;
         @try {
             for (NSArray *c in cases) {
                 FixtureProject *source = project(YES);
@@ -1261,14 +1385,18 @@ static void nativeTests(void) {
                 gRBN2OrigSig = rbn_idsig(res); gRBN2Format = rbn2_format(gRBN2OrigSeq, res);
                 NSString *path = rbdup_storeFile(copy);
                 NSArray *answers = c[0]; int change = [c[1] intValue];
+                gRBNNewest = c.count > 5 ? [c[5] intValue] : 0;
                 __block NSUInteger exports = 0; __block BOOL held = YES;
                 fixtureExport = ^NSString *{
                     held = held && gRBNBusy && gRBNPlan; // the check reads the plan until the conversion ends
                     NSString *answer = answers[MIN(exports, answers.count - 1)]; ++exports;
-                    if (change == MARKER) dispatch_async(dispatch_get_main_queue(), ^{
+                    void (^relabel)(void) = ^{
                         NSMutableDictionary *later = [[NSDictionary dictionaryWithContentsOfFile:path] mutableCopy];
-                        later[@"project"] = @"Renamed"; [later writeToFile:path atomically:YES]; });
+                        later[@"project"] = @"Renamed"; [later writeToFile:path atomically:YES]; };
+                    if (change == MARKER) dispatch_async(dispatch_get_main_queue(), relabel);
                     if (change == LIBRARY) dispatch_async(dispatch_get_main_queue(), ^{ lib.projects = @[]; });
+                    if (change == MARKER_NOW) relabel();
+                    if (change == LIBRARY_NOW) lib.projects = @[];
                     return answer.length ? answer : nil;
                 };
                 if (![plan[@"roles"][@"dialogue"][@"silent"] boolValue] || !rbn2_reserveCopy(copy, [FixtureEditor new])) return FAILED;
@@ -1284,7 +1412,7 @@ static void nativeTests(void) {
             return YES;
         } @finally {
             if (gRBNBusy) rbn_finish(@"fixture stopped", NO);
-            fixtureExport = nil; memcpy(gRBNCheckWaits, saved, sizeof saved);
+            fixtureExport = nil; gRBNNewest = newest; memcpy(gRBNCheckWaits, saved, sizeof saved);
         }
     });
     test("an unavailable export is unverified and still bypasses the mixer on the native copy", ^BOOL{

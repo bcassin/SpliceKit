@@ -1405,6 +1405,8 @@ static void audioTests(void) {
             @[@(bottom), @(at(-96)), @YES], @[@(bottom), @0, @YES], @[@-96, @0, @YES],
             @[@-100, @(at(-80)), @NO], @[@(bottom), @(at(-90)), @NO], @[@-80, @0, @NO], @[@-80, @(at(-100)), @NO],
             @[@-60, @(at(-60.5)), @NO], @[@-60, @(at(-59)), @NO], @[@0, @(at(-.01)), @NO],
+            // A negative gain plays the mix inverted, however small it is.
+            @[@-100, @(-.5), @NO], @[@(bottom), @(-at(-120)), @NO], @[@-96, @(-1), @NO], @[@0, @(-1), @NO],
         ];
         for (NSArray *c in cases) {
             project(YES); FixtureStack *stack = dialogue();
@@ -1412,6 +1414,15 @@ static void audioTests(void) {
             NSString *result = [RBBusModel setLevelDB:[c[0] doubleValue] forRole:@"dialogue"];
             if ([result containsString:@" ok"] != [c[2] boolValue] || [result hasPrefix:@"ERR"] == [c[2] boolValue]) return FAILED;
             if ([c[2] boolValue] ? stack.points.count != 0 : !intact(.5)) return FAILED;
+        }
+        FixtureStack *stack = [FixtureStack new];
+        for (NSNumber *sample in @[@(-.5), @(-1e-12), @(NAN), @(INFINITY), @(-INFINITY)]) {
+            stack.gain = sample.doubleValue;
+            for (NSNumber *dB in @[@(bottom), @-100, @-96, @-60, @0]) if (rbm_levelReached(stack, at(dB.doubleValue))) return FAILED;
+        }
+        for (NSNumber *sample in @[@0, @(-0.0), @(at(-120))]) {
+            stack.gain = sample.doubleValue;
+            if (!rbm_levelReached(stack, at(-100)) || rbm_levelReached(stack, at(-80))) return FAILED;
         }
         return YES;
     });
@@ -1483,6 +1494,7 @@ static void audioTests(void) {
         weakRepeat = repeat;
         [manager beginUndoGrouping]; repeat(manager); [manager endUndoGrouping];
     };
+    void (^edited)(void) = ^{ rbg_muteEdited(seqKeyOf(rbm_root())); rbg_muteLook(); }; // the look after an edit
     test("a mute during playback rebuilds the stream once, for shown mixes only", ^BOOL{
         // Edits reach the check through the undo manager's notifications, as in Final Cut.
         project(YES); if (!drainMain()) return FAILED;
@@ -1490,7 +1502,7 @@ static void audioTests(void) {
         BOOL enforce = gEnfPending; gEnfPending = YES; // the timed lane repair is not under test
         NSArray *observers = rbg_installObservers();
         @try {
-            rbg_muteLook(NO); // the poll's baseline
+            rbg_muteLook(); // the poll's baseline
             // Final Cut's own Disable command (V) does not pass through the mixer.
             void (^toggle)(void) = ^{ [host actionToggleEnabled:@[rbm_clipFor(rbm_root(), @"dialogue")] error:nil]; };
             host.isPlaying = YES;
@@ -1506,7 +1518,7 @@ static void audioTests(void) {
             project(YES); host.playheadTime = start; host.isPlaying = YES;
             group(^{}); if (rebuilds() != 0) return FAILED;
             if (!rbx_setMuted(@"dialogue", YES)) return FAILED;
-            rbg_muteLook(NO); host.isPlaying = NO; doHideUser(); if (!drainMain()) return FAILED;
+            rbg_muteLook(); host.isPlaying = NO; doHideUser(); if (!drainMain()) return FAILED;
             host.playheadTime = start; host.isPlaying = YES;
             group(^{}); if (rebuilds() != 0) return FAILED;
         } @finally {
@@ -1518,16 +1530,16 @@ static void audioTests(void) {
     test("a mute whose mixes cannot be read rebuilds the stream at the next readable look", ^BOOL{
         const CMTime start = CMTimeMake(3000, 600), once = CMTimeMake(3030, 600);
         project(YES); host.playheadTime = start; host.isPlaying = YES;
-        rbg_muteLook(NO);
+        rbg_muteLook();
         FixtureRoot *root = host.primaryObject; NSMutableArray *anchors = root.anchoredItems;
         if (![host actionToggleEnabled:@[rbm_clipFor(root, @"dialogue")] error:nil]) return FAILED;
         root.anchoredItems = (id)@"unreadable";
-        rbg_muteLook(YES); rbg_muteLook(NO);
+        edited(); rbg_muteLook();
         if (CMTimeCompare(host.playheadTime, start)) return FAILED;
         root.anchoredItems = anchors;
-        rbg_muteLook(NO); // the poll makes up the missed edit
+        rbg_muteLook(); // the poll makes up the missed edit
         if (CMTimeCompare(host.playheadTime, once)) return FAILED;
-        rbg_muteLook(NO); rbg_muteLook(YES);
+        rbg_muteLook(); edited();
         return CMTimeCompare(host.playheadTime, once) == 0;
     });
     // A playing project whose edits are heard about as in Final Cut, starting from the poll's baseline.
@@ -1537,7 +1549,7 @@ static void audioTests(void) {
         BOOL enforce = gEnfPending; gEnfPending = YES; // the timed lane repair is not under test
         NSArray *observers = rbg_installObservers();
         @try {
-            rbg_muteLook(NO); host.playheadTime = start; host.isPlaying = YES;
+            rbg_muteLook(); host.playheadTime = start; host.isPlaying = YES;
             return body();
         } @finally {
             for (id observer in observers) [NSNotificationCenter.defaultCenter removeObserver:observer];
@@ -1553,7 +1565,7 @@ static void audioTests(void) {
             if (countMixes()) return FAILED;
             group(^{ ok = rbx_reveal(root, key, nil, @"test"); });
             if (!ok || countMixes() != 3 || rebuilds() != 0) return FAILED;
-            doHideUser(); rebuilds(); rbg_muteLook(NO);
+            doHideUser(); rebuilds(); rbg_muteLook();
             if (hardware) { gRRRoot = root; gRRKey = key; }
             @try {
                 group(^{ ok = hardware ? !rr_toggle(@"dialogue", 2) : rbx_reveal(root, key, @"dialogue", @"test") && rbx_setMuted(@"dialogue", YES); });
@@ -1586,8 +1598,87 @@ static void audioTests(void) {
             gOwnEdit = YES; group(disable); if (rebuilds() != 0) return FAILED;
             gOwnEdit = NO; rbg_pollMixes(); if (rebuilds() != 1) return FAILED;
             // Inside a compound clip there is nothing to compare, and nothing is forgotten.
-            host.isProject = NO; disable(); rbg_muteLook(YES); rbg_muteLook(NO); if (rebuilds() != 0) return FAILED;
-            host.isProject = YES; rbg_muteLook(YES); return rebuilds() == 1 ? YES : FAILED;
+            host.isProject = NO; disable(); edited(); rbg_muteLook(); if (rebuilds() != 0) return FAILED;
+            host.isProject = YES; edited(); return rebuilds() == 1 ? YES : FAILED;
+        });
+    });
+    test("a mute in a project opened while the mixer is busy is heard once it is free, and nothing else is", ^BOOL{
+        return muteCase(YES, ^BOOL{
+            void (^open)(BOOL) = ^(BOOL shown) { project(shown); host.playheadTime = start; host.isPlaying = YES; switched(); };
+            void (^show)(void) = ^{ showFixture(0.5); ++gRBGen; };
+            void (^hide)(void) = ^{ [host.primaryObject.anchoredItems removeAllObjects]; ++gRBGen; };
+            for (int turn = 0; turn < 2; ++turn) { // also when the main queue has not run since the press
+                gRBNBusy = YES; open(YES); if (turn && rebuilds() != 0) return FAILED;
+                group(disable); if (turn && rebuilds() != 0) return FAILED;
+                rbn_finish(@"done", NO); if (gRBNBusy || rebuilds() != 1) return FAILED;
+                rbn_finish(@"done", NO); if (rebuilds() != 0) return FAILED;
+            }
+            // The switch alone, and Show or Hide in the project it opened.
+            gRBNBusy = YES; open(YES); if (rebuilds() != 0) return FAILED;
+            rbn_finish(@"done", NO); if (rebuilds() != 0) return FAILED;
+            gRBNBusy = YES; open(YES); group(hide); if (countMixes() || rebuilds() != 0) return FAILED;
+            rbn_finish(@"done", NO); if (rebuilds() != 0) return FAILED;
+            gRBNBusy = YES; open(NO); group(show); if (countMixes() != 3 || rebuilds() != 0) return FAILED;
+            rbn_finish(@"done", NO); if (rebuilds() != 0) return FAILED;
+            // A mix shown and then muted during the same wait.
+            gRBNBusy = YES; open(NO); group(show); if (rebuilds() != 0) return FAILED;
+            group(disable); if (rebuilds() != 0) return FAILED;
+            rbn_finish(@"done", NO); if (rebuilds() != 1) return FAILED;
+            // One that was muted and then hidden again has nothing left to rebuild.
+            gRBNBusy = YES; open(YES); group(disable); if (rebuilds() != 0) return FAILED;
+            group(hide); rbn_finish(@"done", NO); return rebuilds() == 0 ? YES : FAILED;
+        });
+    });
+    test("a mute waiting in one project is not charged to another, and is made up when its own opens again", ^BOOL{
+        return muteCase(YES, ^BOOL{
+            for (int turn = 0; turn < 2; ++turn) {
+                FixtureProject *first = host;
+                gRBNBusy = YES; group(disable); if (turn && rebuilds() != 0) return FAILED;
+                FixtureProject *second = project(YES); host.playheadTime = start; host.isPlaying = YES; switched();
+                if (rebuilds() != 0) return FAILED;
+                rbn_finish(@"done", NO); if (rebuilds() != 0) return FAILED;
+                group(^{}); if (rebuilds() != 0) return FAILED;
+                host = first; host.playheadTime = start; ++gRBGen; switched(); if (rebuilds() != 1) return FAILED;
+                switched(); group(^{}); if (rebuilds() != 0) return FAILED;
+                host = second; ++gRBGen; switched(); if (rebuilds() != 0) return FAILED;
+                group(disable); if (rebuilds() != 1) return FAILED;
+            }
+            return YES;
+        });
+    });
+    test("the first mute is heard in a project that was open before the mixer started", ^BOOL{
+        for (int busy = 0; busy < 2; ++busy) {
+            project(YES); if (!drainMain()) return FAILED;
+            host.playheadTime = start; host.isPlaying = YES;
+            BOOL enforce = gEnfPending; gEnfPending = YES; gRBNBusy = busy;
+            NSArray *observers = rbg_installObservers();
+            @try {
+                group(disable); if (rebuilds() != (busy ? 0 : 1)) return FAILED;
+                if (busy) rbn_finish(@"done", NO);
+                if (rebuilds() != busy) return FAILED;
+            } @finally {
+                for (id observer in observers) [NSNotificationCenter.defaultCenter removeObserver:observer];
+                gRBNBusy = NO; drainMain(); gEnfPending = enforce;
+            }
+        }
+        return YES;
+    });
+    test("a mix whose role cannot be read keeps its last known state, so a mute made meanwhile is heard", ^BOOL{
+        return muteCase(YES, ^BOOL{
+            FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue"); NSSet *roles = clip.roles;
+            void (^roled)(NSSet *) = ^(NSSet *set) { clip.roles = set; ++gRBGen; };
+            void (^press)(void) = ^{ [host actionToggleEnabled:@[clip] error:nil]; };
+            roled([NSSet set]); // still one of the mixes, on or off, but nobody can say which
+            if (!isBusClip(clip) || busKeyOfClip(clip) || !rb_playback(clip)) return FAILED;
+            rbg_pollMixes(); roled(roles); rbg_pollMixes(); if (rebuilds() != 0) return FAILED;
+            roled([NSSet set]); group(press); if (rebuilds() != 0) return FAILED;
+            rbg_pollMixes(); if (rebuilds() != 0) return FAILED;
+            roled(roles); rbg_pollMixes(); if (rebuilds() != 1) return FAILED;
+            rbg_pollMixes(); if (rebuilds() != 0) return FAILED;
+            // Pressed while it could be read, looked at only when it could not.
+            group(press); roled([NSSet set]); if (rebuilds() != 0) return FAILED;
+            roled(roles); rbg_pollMixes(); if (rebuilds() != 1) return FAILED;
+            rbg_pollMixes(); return rebuilds() == 0 ? YES : FAILED;
         });
     });
     test("a mix whose on or off state cannot be read keeps the last known one until it can", ^BOOL{
@@ -1614,6 +1705,41 @@ static void audioTests(void) {
             gEnfPending = NO; post(NSUndoManagerDidCloseUndoGroupNotification);
             BOOL touched = gEnfPending || gMutePending; gEnfPending = YES;
             return !touched && drainMain() && rebuilds() == 0 ? YES : FAILED;
+        });
+    });
+    test("an undo or a changed range reported on another thread touches nothing before the main one knows whose it is", ^BOOL{
+        return muteCase(YES, ^BOOL{
+            void (^elsewhere)(void (^)(void)) = ^(void (^work)(void)) {
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ work(); dispatch_semaphore_signal(done); });
+                dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+            };
+            NSArray *names = @[NSUndoManagerDidCloseUndoGroupNotification, NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification];
+            NSUndoManager *temporary = [NSUndoManager new]; // Final Cut uses one during every timeline reload
+            BOOL wave = gWave, pending = gInvalPending;
+            NSArray *observers = rbObserveWaveEdits();
+            @try {
+                gWave = YES; gInvalPending = YES; // the timed waveform refresh is not under test
+                for (int direct = 0; direct < 2; ++direct) for (int background = 0; background < 2; ++background) for (NSString *name in names) {
+                    host.noUndoHandler = direct; // the undo manager then comes from the project itself
+                    disable();
+                    for (int ours = 0; ours < 2; ++ours) {
+                        NSUndoManager *manager = ours ? host.undoManager : temporary;
+                        long seen = gInvalSeen, gen = gRBGen;
+                        void (^post)(void) = ^{ [NSNotificationCenter.defaultCenter postNotificationName:name object:manager]; };
+                        if (background) elsewhere(post); else post();
+                        if ((background || !ours) && (gInvalSeen != seen || gRBGen != gen || gMutePending)) return FAILED;
+                        if (!drainMain() || rebuilds() != ours || gInvalSeen != seen + ours) return FAILED;
+                    }
+                }
+                long seen = gInvalSeen, gen = gRBGen;
+                elsewhere(^{ rangeNote(nil, NULL, nil); });
+                if (gInvalSeen != seen || gRBGen != gen) return FAILED;
+                return drainMain() && gInvalSeen == seen + 1 && gRBGen != gen ? YES : FAILED;
+            } @finally {
+                for (id observer in observers) [NSNotificationCenter.defaultCenter removeObserver:observer];
+                gWave = wave; gInvalPending = pending;
+            }
         });
     });
     test("a rebuild waiting for an undo is dropped with its project and by a newer rebuild", ^BOOL{

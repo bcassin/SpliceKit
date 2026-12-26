@@ -327,6 +327,7 @@ static NSURL *libraryPreset;
 @property (copy) void (^afterSave)(void);
 @property (copy) void (^readingFocus)(void);
 @property BOOL missingManager;
+@property BOOL noUndoHandler; // the project then offers its undo manager itself
 // Given to a clip in place of its bare main role, as FCP does.
 @property FixtureRole *defaultSubrole;
 @property BOOL ignoreLaneToggle, throwLaneToggle;
@@ -355,7 +356,7 @@ NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
     return CMTIME_IS_NUMERIC(self.start) ? CFBridgingRelease(CMTimeCopyAsDictionary(self.start, kCFAllocatorDefault)) : nil;
 }
 - (id)sequence { return self; }
-- (id)undoHandler { return self; }
+- (id)undoHandler { return self.noUndoHandler ? nil : self; }
 - (id)library { return self; }
 - (NSString *)displayName { return @"Same project name"; }
 - (NSArray *)mainRoles { return @[self.roleMap[@"dialogue"], self.roleMap[@"master"]]; }

@@ -201,7 +201,7 @@ static NSSet *rbx_disabledUIDs(id root) {
 // With the mixes hidden, M flips the saved bus's "enabled" flag (saved with the library, no undo step); S falls back to the role's real clips (never mix clips).
 // State per strip: 1 = pressed here, 2 = implied (its role or the Master is muted / its role is soloed), shown dimmed.
 static void rbsm_setClipOn(id seq, id clip, BOOL on); static BOOL rbsm_busEnabled(id root, NSString *uid);      // RoleBusSubMix.m
-static BOOL gMutePending; static void rbg_muteLook(BOOL edit);      // RoleBusGuard.m
+static void rbg_muteLook(void);      // RoleBusGuard.m
 static BOOL rbx_setMuted(NSString *uuid, BOOL muted) {
     id root = rbm_root(), seq = activeSequence(); if (!root || !seq || !uuid) return NO;
     id clip = nil;
@@ -209,7 +209,7 @@ static BOOL rbx_setMuted(NSString *uuid, BOOL muted) {
     if (!rb_muteSnapshot(root) || !rbm_controlTarget(root, uuid, &clip)) return NO;
     if (clip) {
         if (!rb_playback(clip)) return NO;
-        rbg_muteLook(gMutePending);      // mixes shown a moment ago have no earlier state to compare with
+        rbg_muteLook();      // mixes shown a moment ago have no earlier state to compare with
         rbsm_setClipOn(seq, clip, !muted);
         id current = nil;
         gRBGen++;

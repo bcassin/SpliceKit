@@ -6,6 +6,12 @@ static void surfacePacket(uint8_t status, uint8_t data1, uint8_t data2) {
     mc_drain();
 }
 
+// The lower line of a strip on the surface's display.
+static BOOL surfaceShows(int strip, NSString *text) {
+    NSString *label = [[NSString alloc] initWithBytes:gMCLcd + 56 + strip * 7 length:6 encoding:NSASCIIStringEncoding];
+    return [[label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] isEqual:text];
+}
+
 static void surfaceTest(const char *name, BOOL (^body)(void)) {
     test(name, ^BOOL{
         project(YES);
@@ -252,23 +258,67 @@ static void hardwareTests(void) {
         }
         return YES;
     });
+    surfaceTest("a full queue without positions keeps the last touches of every strip and stays bounded", ^BOOL{
+        surfacePacket(0x90, 0x68, 127);
+        surfacePacket(0xe0, 6, 109);
+        surfacePacket(0x90, 0x69, 127); // the second fader is held, and stays so
+        if (dialogue().gain != 1 || !gEditDepth || !gMC[1].touch) return FAILED;
+        const uint8_t button[] = {0x90, 0x60, 127};
+        for (int i = 0; i < 2000; ++i) mc_bytes(button, sizeof button);
+        if (gMCQ.count != 2000) return FAILED;
+        // Two touch sensors chatter while Final Cut is busy. One ends released, the other held.
+        for (int i = 0; i < 1000; ++i) {
+            const uint8_t fader[] = {i % 2 ? 0x80 : 0x90, 0x68, i % 2 ? 0 : 127};
+            const uint8_t master[] = {i % 2 ? 0x90 : 0x80, 0x70, i % 2 ? 127 : 0};
+            mc_bytes(fader, sizeof fader);
+            mc_bytes(master, sizeof master);
+            if (gMCQ.count > 2018) return FAILED;
+        }
+        NSMutableArray *kept = [NSMutableArray array];
+        for (NSData *message in gMCQ) {
+            const uint8_t *b = message.bytes;
+            if (mc_touchStrip(message) >= 0) [kept addObject:@[@(b[1]), @(b[0] == 0x90)]];
+        }
+        if (![kept isEqual:@[@[@0x68, @YES], @[@0x70, @NO], @[@0x68, @NO], @[@0x70, @YES]]]) return FAILED;
+        mc_drain();
+        if (gMC[0].touch || !gMC[1].touch || !gMC[8].touch || gEditDepth || gRRMoves.count ||
+            dialogue().gain != 1 || !host.undoManager.canUndo) return FAILED;
+        [host.undoManager undo];
+        return dialogue().gain == 0.5 && !host.undoManager.canUndo;
+    });
     surfaceTest("a mute nobody can read is shown as unknown, not as a dark lamp alone", ^BOOL{
-        BOOL (^shows)(int, NSString *) = ^(int strip, NSString *text) {
-            NSString *label = [[NSString alloc] initWithBytes:gMCLcd + 56 + strip * 7 length:6 encoding:NSASCIIStringEncoding];
-            return [[label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] isEqual:text]; };
         void (^poll)(void) = ^{ for (int i = 0; i < 12; ++i) rr_poll(); }; // the state is read at 2 Hz
         FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
-        poll(); if (!shows(0, @"-6.0") || gMCLed[0x10]) return FAILED;
+        poll(); if (!surfaceShows(0, @"-6.0") || gMCLed[0x10]) return FAILED;
         clip.throwPlayback = YES; poll();
-        if (!shows(0, @"Mute?") || !shows(1, @"Mute?")) return FAILED;
+        if (!surfaceShows(0, @"Mute?") || !surfaceShows(1, @"Mute?")) return FAILED;
         clip.throwPlayback = NO; poll();
-        if (!shows(0, @"-6.0")) return FAILED;
+        if (!surfaceShows(0, @"-6.0")) return FAILED;
         gRRMutes = @{@"muted":[NSSet set], @"pending":[NSSet setWithObject:@"alice"]}; // one strip waits to be restored
         mc_refresh(gRROrder);
-        if (!shows(0, @"-6.0") || !shows(1, @"Mute?")) return FAILED;
+        if (!surfaceShows(0, @"-6.0") || !surfaceShows(1, @"Mute?")) return FAILED;
         gRRMutes = @{@"muted":[NSSet setWithObject:@"alice"], @"pending":[NSSet setWithObject:@"alice"]};
         mc_refresh(gRROrder);
-        return shows(1, @"Mute?") && gMCLed[0x11] == 0x7f;
+        return surfaceShows(1, @"Mute?") && gMCLed[0x11] == 0x7f;
+    });
+    surfaceTest("a mute nobody can read stays on the display while automation moves the pan", ^BOOL{
+        FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+        FixtureStack *pan = [FixtureStack new];
+        dialogue().surroundPannerEffect = pan;
+        // Every poll finds the pan somewhere else, so its readout never times out.
+        __block double at = 0;
+        void (^sweep)(void) = ^{ at = at < 80 ? at + 1 : 10; pan.gain = at; rr_poll(); };
+        for (int i = 0; i < 12; ++i) sweep(); // the mutes are read at 2 Hz
+        if (!surfaceShows(0, [NSString stringWithFormat:@"R%.0f", at])) return FAILED;
+        clip.throwPlayback = YES;
+        for (int i = 0; i < 12; ++i) sweep();
+        for (int i = 0; i < 24; ++i) { sweep(); if (!surfaceShows(0, @"Mute?")) return FAILED; }
+        clip.throwPlayback = NO;
+        for (int i = 0; i < 12; ++i) sweep();
+        if (!surfaceShows(0, [NSString stringWithFormat:@"R%.0f", at])) return FAILED;
+        gRRMutes = @{@"muted":[NSSet set], @"pending":[NSSet setWithObject:@"dialogue"]}; // waits to be restored
+        pan.gain = at + 5; mc_refresh(gRROrder);
+        return surfaceShows(0, @"Mute?") ? YES : FAILED;
     });
     surfaceTest("a fader pulled to the bottom is kept when Final Cut stores its own lowest level", ^BOOL{
         dialogue().storedGain = ^(double v) { return MAX(v, rbm_lin(-96)); };

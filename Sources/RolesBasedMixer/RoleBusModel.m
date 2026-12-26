@@ -22,10 +22,14 @@ static double rbm_dB(double lin) { if (!isfinite(lin)) return 0.0; return lin <=
 static CMTime rbm_t(double s) { return CMTimeMakeWithSeconds(s, 24000); }
 static id rbm_root(void) { return msg0(activeSequence(), "primaryObject"); }
 static id rbm_levelCh(id stack) { return msg0(stack, "audioLevelChannel"); }
-static double rbm_levelAt(id stack, double t) {
+// The sample exactly as the host reports it, which can be negative or not a number.
+static double rbm_sampleAt(id stack, double t) {
     id ch = rbm_levelCh(stack); SEL s = SEL_("curveDoubleValueAtTime:");
     if (!ch || ![ch respondsToSelector:s]) return 1;
-    double v = ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, s, rbm_t(t));
+    return ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, s, rbm_t(t));
+}
+static double rbm_levelAt(id stack, double t) {
+    double v = rbm_sampleAt(stack, t);
     return isfinite(v) ? v : 1;      // v470: a NaN curve reads as 0 dB (rb_sanitizeStack repairs it)
 }
 static long rbm_keyCount(id stack) {
@@ -818,10 +822,12 @@ static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what,
 // ---------- mutations ----------
 // A fixed margin would call -80 dB silence. Below unity the margin shrinks with the level. From -96 dB down, where the
 // mixer has nothing left to show, the host may keep its own lowest level or zero instead: that is silence too.
+// A negative gain is not. It plays the mix with its polarity inverted, and a curve that is not a number is unread.
 static BOOL rbm_levelReached(id st, double lin) {
     const double silence = rbm_lin(-96);
     for (int t = 0; t <= 5; t += 5) {
-        double level = rbm_levelAt(st, t);
+        double level = rbm_sampleAt(st, t);
+        if (!isfinite(level) || level < 0) return NO;
         if (lin <= silence * 1.001 ? level > silence * 1.001 : fabs(level - lin) > MIN(1e-4, lin * .01)) return NO;
     }
     return YES;

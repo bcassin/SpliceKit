@@ -1962,6 +1962,8 @@ static void invalidateBusClipsNow(void) {
     } @catch (id e) { gInvalidating = NO; rb_log(@"invalidate exception %@", e); }
 }
 static void rangeNote(id self, SEL _cmd, id n) {
+    // Final Cut can report a range on any thread. This state belongs to the main one.
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ rangeNote(self, _cmd, n); }); return; }
     if (!gEnabled || gInvalidating) return;
     gRBGen++;
     if (!gWave) return;
@@ -1971,12 +1973,29 @@ static void rangeNote(id self, SEL _cmd, id n) {
     gInvalPending = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ invalidateBusClipsNow(); });
 }
+static NSUndoManager *seqUndoManager(void);
 // 2026-12-06: only the PROJECT's undo manager counts as an edit. Final Cut opens and undoes a group on a temporary undo manager during
 // every timeline reload; reacting to that re-invalidated all mix clips and bumped gRBGen (dropping every per-generation cache) on each reload.
 static BOOL rbIsProjectUndo(NSNotification *n) {
     NSUndoManager *u = n.object;
-    if (![u isKindOfClass:[NSUndoManager class]] || ![NSThread isMainThread]) return YES;
-    @try { id pu = msg0(msg0(activeSequence(), "undoHandler"), "undoManager"); return !pu || u == pu; } @catch (id e) { return YES; }
+    if (![u isKindOfClass:[NSUndoManager class]]) return YES;
+    @try { NSUndoManager *project = seqUndoManager(); return !project || u == project; } @catch (id e) { return YES; }
+}
+// An undo group can close on another thread. The open project and all state that
+// follows its edits belong to the main one, so go there before asking whose it is.
+static NSArray *rbObserveProjectUndo(NSArray<NSString *> *names, void (^edited)(void)) {
+    NSMutableArray *observers = [NSMutableArray array];
+    for (NSString *name in names)
+        [observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+            if (NSThread.isMainThread) { if (rbIsProjectUndo(n)) edited(); }
+            else dispatch_async(dispatch_get_main_queue(), ^{ if (rbIsProjectUndo(n)) edited(); });
+        }]];
+    return observers;
+}
+// Most edits (volume, trims, moves) post no range invalidation, so also refresh after every undoable change.
+static NSArray *rbObserveWaveEdits(void) {
+    return rbObserveProjectUndo(@[NSUndoManagerDidCloseUndoGroupNotification, NSUndoManagerDidUndoChangeNotification,
+        NSUndoManagerDidRedoChangeNotification], ^{ rangeNote(nil, NULL, nil); });
 }
 static void installWaveObserver(void) {
     NSString * __unsafe_unretained *name = (NSString * __unsafe_unretained *)dlsym(RTLD_DEFAULT, "FFRangeInvalidationNotification");
@@ -1991,9 +2010,7 @@ static void installWaveObserver(void) {
     SEL as = SEL_("addObserver:selector:name:object:");
     if (!fc || ![fc respondsToSelector:as]) { rb_log(@"FFNotificationCenter not usable"); return; }
     ((void(*)(id,SEL,id,SEL,id,id))objc_msgSend)(fc, as, target, SEL_("rbRange:"), *name, nil);
-    // Most edits (volume, trims, moves) post no range invalidation, so also refresh after every undoable change.
-    for (NSString *un in @[NSUndoManagerDidCloseUndoGroupNotification, NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification])
-        [[NSNotificationCenter defaultCenter] addObserverForName:un object:nil queue:nil usingBlock:^(NSNotification *n) { if (rbIsProjectUndo(n)) rangeNote(nil, NULL, nil); }];
+    rbObserveWaveEdits();
     rb_log(@"wave observer installed for %@", *name);
 }
 // 2026-12-17: the silent file is made here on first run (2 h stereo ALAC, 48 kHz; ~6 s of work, ~3 MB): written to a temp

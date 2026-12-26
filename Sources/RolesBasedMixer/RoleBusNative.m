@@ -63,8 +63,9 @@ static NSString *gRBNLast = @"(not run)";
 static BOOL gRBNBusy;
 
 // ---- export through FCP's own FCPXML exporter (same path as File > Export XML) ----
-static long long rbn_latestVersionEnum(NSString **verStr) {
-    // newest FCPXMLv1_N.dtd shipped in Interchange.framework; FFXMLExportOptions numbers versions as 16 + N (29 = 1.13, checked live)
+static int gRBNNewest; // the N in FCPXML 1.N, once found
+static int rbn_newestVersion(void) {
+    // newest FCPXMLv1_N.dtd shipped in Interchange.framework
     NSString *res = [[NSBundle bundleWithIdentifier:@"com.apple.Interchange"] resourcePath];
     if (!res) { for (NSBundle *b in [NSBundle allFrameworks]) if ([b.bundlePath.lastPathComponent isEqualToString:@"Interchange.framework"]) { res = b.resourcePath; break; } }
     int best = 0;
@@ -72,8 +73,13 @@ static long long rbn_latestVersionEnum(NSString **verStr) {
         if (![f hasPrefix:@"FCPXMLv1_"] || ![f hasSuffix:@".dtd"]) continue;
         int n = [[f substringWithRange:NSMakeRange(9, f.length - 13)] intValue]; if (n > best) best = n;
     }
-    if (verStr) *verStr = best ? [NSString stringWithFormat:@"1.%d", best] : nil;
-    return best ? 16 + best : 0;
+    return best;
+}
+static long long rbn_latestVersionEnum(NSString **verStr) {
+    // FFXMLExportOptions numbers versions as 16 + N (29 = 1.13, checked live)
+    if (!gRBNNewest) gRBNNewest = rbn_newestVersion();
+    if (verStr) *verStr = gRBNNewest ? [NSString stringWithFormat:@"1.%d", gRBNNewest] : nil;
+    return gRBNNewest ? 16 + gRBNNewest : 0;
 }
 static BOOL rbn_export(id seq, NSString *path, long long version, NSString **err) {
     @try {
@@ -91,11 +97,12 @@ static BOOL rbn_export(id seq, NSString *path, long long version, NSString **err
         return [[NSFileManager defaultManager] fileExistsAtPath:path];
     } @catch (NSException *e) { if (err) *err = [NSString stringWithFormat:@"export exception: %@", e.reason]; return NO; }
 }
-// export at the newest version; falls back to FCP's saved choice if that version is refused
-static NSXMLDocument *rbn_exportDoc(id seq, NSString *path, NSString **err, NSString **gotVersion) {
+// export at the newest version; falls back to FCP's saved choice if that version is refused. The refused export can already have
+// changed or closed the project: with `again`, the fallback runs only if that says the project may still be read.
+static NSXMLDocument *rbn_exportDoc(id seq, NSString *path, BOOL (^again)(void), NSString **err, NSString **gotVersion) {
     NSString *want = nil; long long v = rbn_latestVersionEnum(&want);
     BOOL ok = rbn_export(seq, path, v, err);
-    if (!ok && v) ok = rbn_export(seq, path, 0, err);
+    if (!ok && v && (!again || again())) ok = rbn_export(seq, path, 0, err);
     if (!ok) return nil;
     NSError *pe = nil;
     BOOL isDir = NO; [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
@@ -120,9 +127,7 @@ static BOOL rbn_resolveResource(NSString *uid, NSDictionary *resources, NSMutabl
     NSArray *refs = rbn_resourceRefs(resource);
     for (NSXMLNode *ref in refs) if (!ref.stringValue.length ||
         !rbn_resolveResource(ref.stringValue, resources, sig, path)) return NO;
-    NSXMLElement *copy = [resource copy];
-    [copy removeAttributeForName:@"id"];
-    NSData *data = [rbn_canonOf(copy, sig, NULL) dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *data = [rbn_canonOf(resource, sig, NULL) dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     if (!data.length || data.length > UINT32_MAX || !CC_SHA256(data.bytes, (CC_LONG)data.length, digest)) return NO;
     sig[uid] = [[NSData dataWithBytes:digest length:sizeof digest] base64EncodedStringWithOptions:0];
@@ -229,11 +234,42 @@ static NSString *rbn_attrText(NSXMLElement *e, NSXMLNode *a, NSDictionary *sig) 
     }
     return v;
 }
+// NSXML makes no text node for content that is only literal white space, even
+// when asked to preserve everything, but a title can be one space. The element's
+// own XML still has it, so read what is there between the two tags.
+static NSString *rbn_literalText(NSXMLElement *e) {
+    if (e.childCount) return @"";
+    NSString *xml = e.XMLString;
+    NSUInteger end = [xml rangeOfString:@"</" options:NSBackwardsSearch].location, i = 0;
+    if (end == NSNotFound) return @""; // <text-style/>
+    unichar quote = 0; // inside an attribute, > does not end the tag
+    for (; i < end; i++) {
+        unichar c = [xml characterAtIndex:i];
+        if (quote) { if (c == quote) quote = 0; }
+        else if (c == '"' || c == '\'') quote = c;
+        else if (c == '>') break;
+    }
+    if (i >= end) return @"";
+    NSString *text = [xml substringWithRange:NSMakeRange(i + 1, end - i - 1)];
+    return CFBridgingRelease(CFXMLCreateStringByUnescapingEntities(NULL, (__bridge CFStringRef)text, NULL)) ?: text;
+}
+static BOOL rbn_isText(NSXMLElement *e) { return [@[@"text-style", @"text", @"note"] containsObject:e.name]; }
+// A copy can lose that white space. This one is for the comparison only.
+static NSXMLElement *rbn_copyForCheck(NSXMLElement *e) {
+    NSXMLElement *copy = [e copy];
+    NSMutableArray<NSXMLElement *> *from = [NSMutableArray array], *to = [NSMutableArray array];
+    rbn_walk(e, from); rbn_walk(copy, to);
+    for (NSUInteger i = 0; i < MIN(from.count, to.count); i++) {
+        NSString *text = rbn_isText(from[i]) ? rbn_literalText(from[i]) : @"";
+        if (text.length && !to[i].childCount) [to[i] addChild:[NSXMLNode textWithStringValue:text]];
+    }
+    return copy;
+}
 // Child elements and quoted text, in order. The spacing of a title or note is
 // part of the edit. Elsewhere, saved plug-in data for one, it is only layout,
 // and so is white space beside an element. A comment can split one run of text.
 static NSArray *rbn_content(NSXMLElement *e) {
-    BOOL exact = [@[@"text-style", @"text", @"note"] containsObject:e.name], nested = NO;
+    BOOL exact = rbn_isText(e), nested = NO;
     for (NSXMLNode *c in e.children) if (c.kind == NSXMLElementKind) { nested = YES; break; }
     NSMutableArray *out = [NSMutableArray array];
     NSMutableString *run = [NSMutableString string];
@@ -246,6 +282,7 @@ static NSArray *rbn_content(NSXMLElement *e) {
         if (c.kind == NSXMLTextKind) [run appendString:c.stringValue ?: @""];
         else if (c.kind == NSXMLElementKind) { flush(); [out addObject:c]; }
     }
+    if (exact) [run appendString:rbn_literalText(e)];
     flush();
     return out;
 }
@@ -254,8 +291,10 @@ static void rbn_canon(NSXMLElement *e, NSDictionary *sig, NSMutableString *out, 
     (*count)++;
     [out appendString:e.name]; [out appendString:@"("];
     NSMutableArray *at = [NSMutableArray array];
-    for (NSXMLNode *a in e.attributes)
-        if (![a.name isEqualToString:@"modDate"]) [at addObject:[NSString stringWithFormat:@"%@=%@", a.name, rbn_attrText(e, a, sig)]];
+    for (NSXMLNode *a in e.attributes) {
+        if ([a.name isEqualToString:@"modDate"] || ([a.name isEqualToString:@"id"] && [e.parent.name isEqualToString:@"resources"])) continue;
+        [at addObject:[NSString stringWithFormat:@"%@=%@", a.name, rbn_attrText(e, a, sig)]];
+    }
     [at sortUsingSelector:@selector(compare:)];
     [out appendString:[at componentsJoinedByString:@","]]; [out appendString:@"){"];
     NSString *state = rbn_effectText(e);
@@ -305,18 +344,38 @@ static void rbn_canonSorted(NSXMLElement *e, NSDictionary *sig, NSMutableString 
 typedef RBNTime (^RBNMap)(RBNTime);
 static NSSet *gRBNAudioOnlyRefs;      // in-app route: audio-only sources (their lane number is not part of the check, only above/below)
 static NSString *rbn_timeKey(NSString *v) { return rbn2_validTime(v) ? rbn_fmt(rbn_parse(v)) : v ?: @"-"; }
-// `within` is empty, or names the clip without an offset whose own time the
-// connected clips below it are measured in.
+static BOOL rbn_audioOnly(NSXMLElement *e, NSDictionary *sig) {
+    if (![e.name isEqualToString:@"spine"]) {
+        NSString *ref = rbn_attr(e, @"ref");
+        return ref && [gRBNAudioOnlyRefs containsObject:sig[ref] ?: ref];
+    }
+    BOOL audio = NO; // a storyline is, when every clip in it is
+    for (NSXMLNode *n in e.children) {
+        if (n.kind != NSXMLElementKind || [@[@"gap", @"transition"] containsObject:n.name]) continue;
+        if (!rbn_audioOnly((NSXMLElement *)n, sig)) return NO;
+        audio = YES;
+    }
+    return audio;
+}
+static NSString *rbn_laneKey(NSXMLElement *e, NSDictionary *sig) {
+    NSString *lane = rbn_attr(e, @"lane") ?: @"0";
+    if (!lane.intValue || !rbn_audioOnly(e, sig)) return lane;
+    return lane.intValue < 0 ? @"below" : @"above";
+}
+// `within` is empty, or names what the place of a clip depends on: the lane of
+// the connected storyline it is in, which covers or is covered by the others,
+// and the clip without an offset whose own time it is measured in.
 static void rbn_walkItems(NSXMLElement *e, RBNMap f, NSString *within, NSDictionary *sig, NSMutableDictionary *items) {
     NSUInteger place = 0;
     for (NSXMLNode *n in e.children) {
         if (![n isKindOfClass:[NSXMLElement class]]) continue;
         NSXMLElement *c = (NSXMLElement *)n; place++;
         if ([c.name isEqualToString:@"spine"]) {
-            NSString *o = rbn_attr(c, @"offset");
-            if (!o) { rbn_walkItems(c, f, within, sig, items); continue; }
+            NSString *o = rbn_attr(c, @"offset"), *lane = rbn_laneKey(c, sig);
+            NSString *inside = [lane isEqualToString:@"0"] ? within : [within stringByAppendingFormat:@"storyline lane %@ ", lane];
+            if (!o) { rbn_walkItems(c, f, inside, sig, items); continue; }
             RBNTime g = f(rbn_parse(o));
-            rbn_walkItems(c, ^RBNTime(RBNTime x) { return rbn_tadd(g, x); }, within, sig, items);
+            rbn_walkItems(c, ^RBNTime(RBNTime x) { return rbn_tadd(g, x); }, inside, sig, items);
             continue;
         }
         if (!rbn_isItem(c)) continue;
@@ -325,10 +384,8 @@ static void rbn_walkItems(NSXMLElement *e, RBNMap f, NSString *within, NSDiction
         NSString *at = placed ? [within stringByAppendingString:rbn_fmt(gs)]
             : [NSString stringWithFormat:@"%@place %lu in the storyline from %@", within, (unsigned long)place, rbn_fmt(f((RBNTime){0, 1}))];
         NSString *ref = rbn_attr(c, @"ref"); if (ref && sig[ref]) ref = sig[ref];
-        NSString *lane = rbn_attr(c, @"lane") ?: @"0";
-        if (ref && [gRBNAudioOnlyRefs containsObject:ref] && lane.intValue != 0) lane = lane.intValue < 0 ? @"below" : @"above";
         NSString *key = [NSString stringWithFormat:@"%@ \"%@\" at %@ lane %@ length %@ source %@ ref %@ roles %@/%@ enabled %@ src %@", c.name, rbn_attr(c, @"name") ?: @"",
-            at, lane, rbn_timeKey(rbn_attr(c, @"duration")), rbn_timeKey(rbn_attr(c, @"start")), ref ?: @"-", rbn_attr(c, @"audioRole") ?: @"", rbn_attr(c, @"videoRole") ?: @"", rbn_attr(c, @"enabled") ?: @"1", rbn_attr(c, @"srcEnable") ?: @"all"];
+            at, rbn_laneKey(c, sig), rbn_timeKey(rbn_attr(c, @"duration")), rbn_timeKey(rbn_attr(c, @"start")), ref ?: @"-", rbn_attr(c, @"audioRole") ?: @"", rbn_attr(c, @"videoRole") ?: @"", rbn_attr(c, @"enabled") ?: @"1", rbn_attr(c, @"srcEnable") ?: @"all"];
         NSMutableString *content = [NSMutableString string]; rbn_canonSorted(c, sig, content, YES);
         NSMutableArray *list = items[key]; if (!list) { list = [NSMutableArray array]; items[key] = list; }
         [list addObject:content];
@@ -342,6 +399,7 @@ static NSMutableDictionary *rbn_itemsOf(NSXMLElement *seq, NSDictionary *sig) {
     return items;
 }
 static NSXMLElement *gRBNOrigSeq; static NSDictionary *gRBNOrigSig;
+static void rbn2_normLanes(NSXMLElement *e);
 // A match requires both the cut list and the settings on each clip. `differs`
 // is set only when both edits were read and compared.
 static NSString *rbn_compare(NSXMLElement *seqA, NSDictionary *sigA, NSXMLElement *seqB, NSDictionary *sigB, BOOL *matches, BOOL *differs) {
@@ -349,6 +407,7 @@ static NSString *rbn_compare(NSXMLElement *seqA, NSDictionary *sigA, NSXMLElemen
     if (!sigA || !sigB) return @"Could not verify every referenced resource in both exports.";
     for (NSXMLElement *sequence in @[seqA, seqB]) {
         NSDictionary *sig = sequence == seqA ? sigA : sigB;
+        rbn2_normLanes(sequence);
         for (NSXMLNode *ref in rbn_resourceRefs(sequence))
             if (!sig[ref.stringValue]) return @"The edit references an unavailable resource.";
     }
@@ -454,7 +513,7 @@ static NSString *rbn_transform(NSXMLDocument *doc, NSString *newName, NSXMLDocum
         for (NSXMLElement *r in [resources.children copy]) if ([r isKindOfClass:[NSXMLElement class]] && [rbn_attr(r, @"id") isEqualToString:rid]) [r detach];
     }
     if (canonOrig) *canonOrig = rbn_canonOf(seq, rbn_idsig(resources), origCount);
-    gRBNOrigSeq = [seq copy]; gRBNOrigSig = rbn_idsig(resources);
+    gRBNOrigSeq = rbn_copyForCheck(seq); gRBNOrigSig = rbn_idsig(resources);
 
     // 3. the new structure
     NSString *tc = rbn_attr(seq, @"tcStart") ?: @"0s", *dur = rbn_attr(seq, @"duration") ?: @"0s";
@@ -555,7 +614,7 @@ static void rbn_verify(id lib, NSString *newName, NSString *innerName, NSString 
     }
     id seq = msg0(pr, "sequence"); NSString *err = nil, *ver = nil;
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"rolebus-native-check.fcpxmld"];
-    NSXMLDocument *d = seq ? rbn_exportDoc(seq, path, &err, &ver) : nil;
+    NSXMLDocument *d = seq ? rbn_exportDoc(seq, path, nil, &err, &ver) : nil;
     if (!d) { rbn_finish([NSString stringWithFormat:@"%@\n\nCreated \"%@\", but it could not be exported again for the check (%@).", summary, newName, err], alert); return; }
     NSXMLElement *res = rbn_child(d.rootElement, @"resources");
     NSMutableDictionary *media = [NSMutableDictionary dictionary];
@@ -1108,7 +1167,9 @@ static NSDictionary *rbn2_format(NSXMLElement *seq, NSXMLElement *res) {
         if (![key isEqual:rbn_attr(format, @"id")]) continue;
         if (attributes) return nil;
         attributes = [NSMutableDictionary dictionary];
-        for (NSXMLNode *a in format.attributes) if (![a.name isEqual:@"id"]) attributes[a.name] = a.stringValue;
+        // 1/24s and 100/2400s are one frame rate. Final Cut may export either.
+        for (NSXMLNode *a in format.attributes) if (![a.name isEqual:@"id"])
+            attributes[a.name] = [a.name isEqual:@"frameDuration"] ? rbn_timeKey(a.stringValue) : a.stringValue;
     }
     // Compare effective sequence settings at every hop. An omitted
     // setting has the FCPXML default even inside a media resource.
@@ -1250,10 +1311,10 @@ static BOOL rbn2_padding(NSXMLElement *gap, NSXMLElement *previous, NSXMLElement
     return rbn2_equalTime(cut, rbn_attr(gap, @"offset")) &&
         rbn2_equalTime(end, rbn_fmt(rbn_tadd(rbn_attrT(gap, @"offset"), rbn_attrT(gap, @"duration"))));
 }
-static NSXMLDocument *rbn2_exportForCheck(id seq, NSString **err) {
+static NSXMLDocument *rbn2_exportForCheck(id seq, BOOL (^again)(void), NSString **err) {
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
                       [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxmld"]];
-    @try { return rbn_exportDoc(seq, path, err, NULL); }
+    @try { return rbn_exportDoc(seq, path, again, err, NULL); }
     @finally { [[NSFileManager defaultManager] removeItemAtPath:path error:nil]; }
 }
 static NSXMLElement *rbn2_projectSequence(NSXMLDocument *doc) {
@@ -1261,9 +1322,13 @@ static NSXMLElement *rbn2_projectSequence(NSXMLDocument *doc) {
     if (sequences.count != 1 || [[doc.rootElement elementsForName:@"resources"] count] != 1) return nil;
     NSXMLElement *sequence = sequences.firstObject;
     if ([[sequence elementsForName:@"spine"] count] != 1) return nil;
+    // A document has one set of IDs. When two titles define the same style, or a
+    // style takes a resource's ID, nobody can say what a reference to it means.
+    // Look before the comparison gives the styles its own names.
     NSMutableSet *ids = [NSMutableSet set];
-    for (NSXMLElement *resource in [doc nodesForXPath:@"/fcpxml/resources/*[@id]" error:nil]) {
-        NSString *uid = rbn_attr(resource, @"id");
+    for (NSXMLElement *e in rbn_descendants(doc.rootElement, nil, nil)) {
+        if (![e.name isEqual:@"text-style-def"] && ![e.parent.name isEqual:@"resources"]) continue;
+        NSString *uid = rbn_attr(e, @"id");
         if (!uid.length || [ids containsObject:uid]) return nil;
         [ids addObject:uid];
     }
@@ -1271,7 +1336,7 @@ static NSXMLElement *rbn2_projectSequence(NSXMLDocument *doc) {
 }
 static NSString *rbn2_captureOriginal(id seq) {
     NSString *err = nil;
-    NSXMLDocument *d = rbn2_exportForCheck(seq, &err);
+    NSXMLDocument *d = rbn2_exportForCheck(seq, nil, &err);
     if (!d) return [NSString stringWithFormat:@"export of the original failed (%@)", err];
     NSXMLElement *res = rbn_child(d.rootElement, @"resources");
     NSXMLElement *sq = rbn2_projectSequence(d);
@@ -1311,7 +1376,6 @@ static NSString *rbn2_captureOriginal(id seq) {
     }
     if (names.count) return @"could not match every mix clip in the original export";
     NSMutableDictionary *plan = [gRBNPlan mutableCopy]; plan[@"audioXML"] = [payloads copy]; gRBNPlan = [plan copy];
-    rbn2_normLanes(sq);
     gRBN2OrigSeq = sq; gRBN2OrigSig = rbn_idsig(res);
     if (!gRBN2OrigSig) return @"the original has ambiguous or unresolved media resources";
     // audio-only sources: Final Cut re-sorts audio lanes when the mix clips are taken out (sound unchanged), so only above/below counts for them
@@ -1350,7 +1414,6 @@ static NSString *rbn2_checkDocument(NSXMLDocument *d, NSString *innerName, BOOL 
         }
     }
     if (!inner) return @"The compound with the edit was not found in the check export.";
-    rbn2_normLanes(inner);
     // a connected clip hanging past the end of the storyline makes Final Cut pad the compound's storyline with a short gap
     // (the outer compound keeps the project's length): leave that padding out of the comparison
     NSString *pad = @"";
@@ -1365,10 +1428,10 @@ static NSString *rbn2_checkDocument(NSXMLDocument *d, NSString *innerName, BOOL 
     NSString *report = rbn_compare(gRBN2OrigSeq, gRBN2OrigSig, inner, rbn_idsig(res), verified, differs);
     return [NSString stringWithFormat:@"Outer duration, start, video format, audio layout, sample rate and compound placement match.\n%@%@", report, pad];
 }
-static NSString *rbn2_check(id copySeq, NSString *innerName, BOOL *verified, BOOL *differs) {
+static NSString *rbn2_check(id copySeq, NSString *innerName, BOOL (^again)(void), BOOL *verified, BOOL *differs) {
     *verified = *differs = NO;
     NSString *err = nil;
-    NSXMLDocument *doc = rbn2_exportForCheck(copySeq, &err);
+    NSXMLDocument *doc = rbn2_exportForCheck(copySeq, again, &err);
     if (!doc) return [NSString stringWithFormat:@"Could not export the copy for comparison (%@).", err ?: @"no export"];
     return rbn2_checkDocument(doc, innerName, verified, differs);
 }
@@ -1723,17 +1786,19 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     gRBNCopy = nil; // never navigate again during delayed verification
     NSString *summary = [notes componentsJoinedByString:@"\n"];
     NSString *nn = newName;
+    BOOL (^holds)(void) = ^BOOL { return rbn2_markerHolds(pr, seq, lib, sf, committed); };
     rbn2_checkSettled(0, ^NSString *(BOOL *verified, BOOL *retry) {
         NSString *lost = @"The copy, its Native Mix marker or its committed mix could not be confirmed.";
         @try {
             // Never export a project that is no longer the converted copy, or
-            // whose library closed while this read was waiting.
-            if (!rbn2_markerHolds(pr, seq, lib, sf, committed)) return lost;
+            // whose library closed while this read was waiting. The same goes
+            // for a second attempt after the first export was refused.
+            if (!holds()) return lost;
             // Keep native=YES even on an inconclusive export. It protects
             // the copy from having the compound effects applied twice.
             BOOL differs = NO;
-            NSString *check = rbn2_check(seq, innerName, verified, &differs);
-            if (!rbn2_markerHolds(pr, seq, lib, sf, committed) ||
+            NSString *check = rbn2_check(seq, innerName, holds, verified, &differs);
+            if (!holds() ||
                 !rbn2_verifyMix(msg0(seq, "primaryObject"), roleB, subB, masterStack, masterSilent)) {
                 *verified = NO;
                 return lost;
@@ -1808,7 +1873,7 @@ static NSString *rbn_runXML(BOOL alert) {
     if (!shownBefore) { doShowUser(); if (!findBusClips(msg0(seq, "primaryObject")).count) { rbn_finish(@"This project has no role mixes to convert.", alert); return gRBNLast; } }
     NSString *err = nil, *ver = nil;
     NSString *p1 = [NSTemporaryDirectory() stringByAppendingPathComponent:@"rolebus-native-source.fcpxmld"];
-    NSXMLDocument *doc = rbn_exportDoc(seq, p1, &err, &ver);
+    NSXMLDocument *doc = rbn_exportDoc(seq, p1, nil, &err, &ver);
     if (!shownBefore) doHideUser();
     if (!doc) { rbn_finish([NSString stringWithFormat:@"Export failed: %@", err], alert); return gRBNLast; }
     NSXMLDocument *nd = nil; NSString *canon = nil, *innerName = nil; int count = 0; NSMutableArray *notes = [NSMutableArray array];

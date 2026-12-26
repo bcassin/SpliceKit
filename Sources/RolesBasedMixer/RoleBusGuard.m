@@ -323,69 +323,90 @@ static void rbg_sanitizeMixes(id root) {
 // hardware) and rebuild when one that was there before went on or off. A mix that
 // came or went is Show or Hide, which keeps what is heard. Mixes that cannot be
 // read are not an empty list: keep the last known state and let the next look
-// make up the edit. An edit made while the mixer is busy waits the same way.
+// make up the edit. Each project keeps its own state and its own waiting edit,
+// so opening another one neither loses the edit nor charges it to the wrong mix.
 static BOOL gRBNBusy; // RoleBusNative.m
-static NSString *gMuteProject;
-static NSDictionary<NSString *, NSNumber *> *gMuteStates; // mix UID -> on
-static BOOL gMutePending, gMuteRetry;
-static void rbg_muteLook(BOOL edit) {
-    if (gEnabled && rb_idleHere()) return; // inside a clip, or a copy being converted: nothing to compare
-    id root = gEnabled ? rbm_root() : nil;
-    NSString *project = root ? seqKeyOf(root) : nil;
-    if (!project) { gMuteProject = nil; gMuteStates = nil; gMuteRetry = NO; return; }
+static NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *gMuteStates; // project -> mix UID -> on
+static NSMutableSet<NSString *> *gMuteEdits; // projects with an edit that no look has compared yet
+static BOOL gMutePending;
+static void rbg_muteEdited(NSString *project) {
+    if (!project) return;
+    if (!gMuteEdits) gMuteEdits = [NSMutableSet set];
+    [gMuteEdits addObject:project];
+}
+// The mixes that are on or off, or nil when one of them cannot be read or named.
+static NSDictionary<NSString *, NSNumber *> *rbg_muteRead(id root) {
     NSArray *records = scanBusClips(root);
-    NSMutableDictionary *states = records ? [NSMutableDictionary dictionary] : nil;
+    if (!records) return nil;
+    NSMutableDictionary<NSString *, NSNumber *> *states = [NSMutableDictionary dictionary];
     for (NSDictionary *mix in records) {
-        NSString *uid = mix[@"conflict"] ? nil : busKeyOfClip(mix[@"clip"]);
-        if (!uid) continue;
+        if (mix[@"conflict"]) continue;
+        NSString *uid = busKeyOfClip(mix[@"clip"]);
         NSNumber *on = rb_playback(mix[@"clip"]);
-        if (!on) { states = nil; break; }
-        states[uid] = @(on.boolValue && (!states[uid] || [states[uid] boolValue]));
+        if (!uid || !on) return nil;
+        states[uid] = @(on.boolValue && (!states[uid] || states[uid].boolValue));
     }
-    if (!states) { gMuteRetry |= edit; return; }
-    edit |= gMuteRetry; gMuteRetry = NO;
-    BOOL changed = NO;
-    if ([project isEqual:gMuteProject])
-        for (NSString *uid in states) if (gMuteStates[uid] && ![gMuteStates[uid] isEqual:states[uid]]) changed = YES;
-    gMuteProject = project; gMuteStates = states;
-    if (!edit || !changed) return;
+    return states;
+}
+static void rbg_muteLook(void) {
+    if (!gEnabled) { gMuteStates = nil; gMuteEdits = nil; return; }
+    if (rb_idleHere()) return; // inside a clip, or a copy being converted: nothing to compare
+    id root = rbm_root();
+    NSString *project = root ? seqKeyOf(root) : nil;
+    if (!project) return;
+    NSDictionary<NSString *, NSNumber *> *now = rbg_muteRead(root), *before = gMuteStates[project];
+    if (!now) return;
+    BOOL waiting = [gMuteEdits containsObject:project], changed = NO;
+    NSMutableDictionary<NSString *, NSNumber *> *states = [now mutableCopy];
+    for (NSString *uid in now) {
+        if (!waiting || !before[uid] || [before[uid] isEqual:now[uid]]) continue;
+        changed = YES;
+        // While the mixer is busy the edit goes on waiting, and so does the
+        // state that it has to be compared with.
+        if (gRBNBusy) states[uid] = before[uid];
+    }
+    if (!gMuteStates) gMuteStates = [NSMutableDictionary dictionary];
+    gMuteStates[project] = [states copy];
+    if (gRBNBusy) return;
+    [gMuteEdits removeObject:project];
+    if (!changed) return;
     gRBGen++;
     rbRefreshLiveMix();
     if (rbm_rebuild()) rb_log(@"mute: changed during playback, stream rebuilt");
 }
 static void rbg_muteSoon(void) {
     if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ rbg_muteSoon(); }); return; }
-    if (gMutePending || !gEnabled) return;
+    if (!gEnabled) return;
+    // The look can come after another project has opened. Note whose edit it was.
+    @try { rbg_muteEdited(seqKeyOf(rbm_root())); } @catch (id e) { rb_log(@"mute check exception %@", e); }
+    if (gMutePending) return;
     gMutePending = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         gMutePending = NO;
-        if (gOwnEdit || gEnforcing || gRBNBusy) { gMuteRetry = YES; return; }
-        @try { rbg_muteLook(YES); } @catch (id e) { rb_log(@"mute check exception %@", e); }
+        if (gOwnEdit || gEnforcing) return; // the next poll makes it up
+        @try { rbg_muteLook(); } @catch (id e) { rb_log(@"mute check exception %@", e); }
     });
 }
-// Another project opened. Read its mixes before the first mute, not at the next
-// poll. A waiting edit keeps its turn, so this look cannot swallow it.
+// A project opened, or was open before the mixer started. Read its mixes before
+// the first mute, not at the next poll, and also while the mixer is busy.
 static void rbg_muteBaseline(void) {
-    if (gOwnEdit || gEnforcing || gRBNBusy) return;
-    @try { rbg_muteLook(gMutePending); } @catch (id e) { rb_log(@"mute check exception %@", e); }
+    if (gOwnEdit || gEnforcing) return;
+    @try { rbg_muteLook(); } @catch (id e) { rb_log(@"mute check exception %@", e); }
 }
-static void rbg_pollMixes(void) { if (!gOwnEdit && !gEnforcing && !gRBNBusy && !gMutePending) rbg_muteLook(NO); id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
+static void rbg_pollMixes(void) { if (!gOwnEdit && !gEnforcing) rbg_muteLook(); id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
 static NSArray *rbg_installObservers(void) {
-    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     NSMutableArray *observers = [NSMutableArray array];
     // Enforcement does not follow undo or redo: the user must be able to walk back.
-    [observers addObject:[center addObserverForName:NSUndoManagerDidCloseUndoGroupNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        if (rbIsProjectUndo(n)) { rbg_scheduleEnforce(); rbg_muteSoon(); }
-    }]];
-    for (NSString *name in @[NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification])
-        [observers addObject:[center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
-            if (rbIsProjectUndo(n)) rbg_muteSoon();
-        }]];
+    [observers addObjectsFromArray:rbObserveProjectUndo(@[NSUndoManagerDidCloseUndoGroupNotification],
+        ^{ rbg_scheduleEnforce(); rbg_muteSoon(); })];
+    [observers addObjectsFromArray:rbObserveProjectUndo(@[NSUndoManagerDidUndoChangeNotification, NSUndoManagerDidRedoChangeNotification],
+        ^{ rbg_muteSoon(); })];
     // Read at once, and again when Final Cut has finished switching.
-    [observers addObject:[center addObserverForName:@"activeRootItemDidChange" object:nil queue:nil usingBlock:^(NSNotification *n) {
+    [observers addObject:[NSNotificationCenter.defaultCenter addObserverForName:@"activeRootItemDidChange" object:nil queue:nil usingBlock:^(NSNotification *n) {
         if (NSThread.isMainThread) rbg_muteBaseline();
         dispatch_async(dispatch_get_main_queue(), ^{ rbg_muteBaseline(); });
     }]];
+    rbg_muteBaseline();
     return observers;
 }
 
