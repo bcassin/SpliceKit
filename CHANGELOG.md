@@ -2,6 +2,14 @@
 
 Download signed, notarized SpliceKit ZIPs from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases).
 
+## [4.2.1] — 2026-12-27
+
+*Draft entry — to be trimmed and finalized at integration to match the exact fixes that land in v4.2.1 (Build 5).*
+
+- **Roles Based Mixer live playback and Native Mix fixes.** Thanks to [Brian Cassin](https://github.com/bcassin) of InnerParakeet for [#8](https://github.com/latenitefilms/SpliceKit/pull/8). Muting role busses and undoing or redoing mixer changes now take effect during playback without stopping the timeline. Convert to Native Mix handles styled titles, Audio Unit parameter ordering, case-insensitive keywords, and delayed verification retries more reliably.
+- **Planned v4.2.1 audit fixes (mixer and hardware).** Hardens live-mute tracking across hidden mixes, project switches, and Native Mix checks; tightens Native Mix verification strictness for title spacing, keyword/marker names, wrapper adjustments, and offsetless spine clips; and improves deferred rebuilds, low-level fader accuracy, and CommandPost hardware surface handling.
+- **Planned v4.2.1 audit fixes (Lua, control server, and packaging).** Prevents nested Lua calls and panel checks from blocking Final Cut Pro, handles invalid UTF-8 and non-ASCII text safely in Lua, disconnects control-server connections after malformed initial input, checks undefined bridge symbols across both Apple silicon and Intel slices, and adds the local-network usage description and Bonjour service key to Patcher installs.
+
 ## [4.2.0] — 2026-12-23
 
 - **Roles Based Mixer is built in on Apple silicon.** Choose [Splices → Roles Based Mixer → Show Role Mixes](README.md#roles-based-mixer), then press **Command-8** to open the mixer. The mixer is enabled by default. SpliceKit skips older copies of the plug-in and keeps your saved mixes and on/off setting. The illustrated manual is available offline from the mixer menu.

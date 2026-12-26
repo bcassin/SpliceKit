@@ -50,10 +50,14 @@ struct PatcherSetupProbe {
                 let review = LuaLaunchReview.required(in: root, for: copy)
                 precondition(review == nil || review?.copy == copy)
                 print(review?.reason.rawValue ?? "clear")
+            case "update-usage":
+                try PatchInstallation.updateUsageDescriptions(in: root)
             case "status", "recovery":
+                let version = args.count > 4 ? args[3] : "1.2.3"
+                let build = args.count > 4 ? args[4] : "7"
                 let result = PatchStatus.inspect(source: sourceApp, app: destination,
                                                  edition: FinalCutBundle.identifier(of: sourceApp),
-                                                 version: "1.2.3", build: "7")
+                                                 version: version, build: build)
                 if args[1] == "status" {
                     print(result.state, result.canLaunch, result.stockChanged, result.needsRepair)
                 } else {

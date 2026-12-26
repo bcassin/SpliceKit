@@ -786,7 +786,7 @@ struct PatchInstallation: Sendable {
 
         await step(.installFramework)
         try installFramework(in: app)
-        try updateUsageDescriptions(in: app)
+        try Self.updateUsageDescriptions(in: app)
         try Task.checkCancellation()
         await step(.verifyApp)
         if let helper {
@@ -872,7 +872,7 @@ struct PatchInstallation: Sendable {
         }
     }
 
-    private func updateUsageDescriptions(in app: URL) throws {
+    static func updateUsageDescriptions(in app: URL) throws {
         let url = app.appendingPathComponent("Contents/Info.plist")
         var format = PropertyListSerialization.PropertyListFormat.xml
         guard var info = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: &format) as? [String: Any] else {
@@ -881,6 +881,14 @@ struct PatchInstallation: Sendable {
         info["NSSpeechRecognitionUsageDescription"] = "SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro."
         info["NSCameraUsageDescription"] = "SpliceKit LiveCam uses the camera for native webcam recording inside Final Cut Pro."
         info["NSMicrophoneUsageDescription"] = "SpliceKit uses the microphone for LiveCam capture and command palette voice dictation inside Final Cut Pro."
+        if (info["NSLocalNetworkUsageDescription"] as? String)?.isEmpty ?? true {
+            info["NSLocalNetworkUsageDescription"] = "SpliceKit discovers nearby Vision Pro headsets on your local network to send immersive preview video."
+        }
+        var services = info["NSBonjourServices"] as? [String] ?? []
+        if !services.contains("_ivtpreviewclient._tcp") {
+            services.append("_ivtpreviewclient._tcp")
+        }
+        info["NSBonjourServices"] = services
         try PropertyListSerialization.data(fromPropertyList: info, format: format, options: 0).write(to: url, options: .atomic)
     }
 

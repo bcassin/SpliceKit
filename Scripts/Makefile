@@ -317,7 +317,7 @@ $(OUTPUT): $(OBJS) $(LUA_LIB) Sources | $(BUILD_DIR)
 		$(INSTALL_NAME) $(OBJS) $(LUA_LIB) $(CPP_LIBS) -o $(OUTPUT)
 	@# -undefined dynamic_lookup lets calls into FCP internals resolve at load time,
 	@# but unresolved bridge and timeline helpers can crash FCP during initialization.
-	@undef="$$(nm -u $(OUTPUT) | awk '/^_(SpliceKit_|SKEdit|SKBatchSummary)/ {print $$NF}' | sort -u)"; \
+	@undef="$$(nm -arch all -u $(OUTPUT) | awk '/^_(SpliceKit_|SKEdit|SKBatchSummary)/ {print $$NF}' | sort -u)"; \
 	if [ -n "$$undef" ]; then \
 		echo "ERROR: undefined SpliceKit symbols in $(OUTPUT):" >&2; \
 		echo "$$undef" | sed 's/^/  /' >&2; \

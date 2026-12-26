@@ -1580,3 +1580,34 @@ int main(int argc, char **argv) {
         self.assertIn("Installation requested", self.invoke("request", "0"))
         self.assertIn("couldn’t start", self.invoke("request", "1"))
         self.assertIn("Command Line Tools", self.invoke("helper", "10", success=False))
+
+    def test_4_2_0_build_4_install_is_offered_update_to_4_2_1_build_5(self):
+        project = ROOT / "Patcher/SpliceKit.xcodeproj/project.pbxproj"
+        objects = plistlib.loads(subprocess.check_output(
+            ["plutil", "-convert", "xml1", "-o", "-", project]
+        ))["objects"]
+        target_configs = [
+            obj["buildSettings"] for obj in objects.values()
+            if obj.get("isa") == "XCBuildConfiguration"
+            and "MARKETING_VERSION" in obj.get("buildSettings", {})
+        ]
+        self.assertEqual(len(target_configs), 2)
+        for settings in target_configs:
+            self.assertEqual(settings["MARKETING_VERSION"], "4.2.1")
+            self.assertEqual(str(settings["CURRENT_PROJECT_VERSION"]), "5")
+
+        self.fixture()
+        self.invoke("install", "ok")
+        info = self.destination / "Contents/Frameworks/SpliceKit.framework/Versions/A/Resources/Info.plist"
+        for recorded_version, recorded_build, expected in (
+            ("4.2.0", "4", "updateAvailable false false false"),
+            ("4.2.1", "4", "updateAvailable false false false"),
+            ("4.2.0", "5", "updateAvailable false false false"),
+            ("4.2.1", "5", "current true false false"),
+        ):
+            with self.subTest(version=recorded_version, build=recorded_build):
+                values = plistlib.loads(info.read_bytes())
+                values["CFBundleShortVersionString"] = recorded_version
+                values["CFBundleVersion"] = recorded_build
+                info.write_bytes(plistlib.dumps(values))
+                self.assertEqual(self.invoke("status", "4.2.1", "5"), expected)

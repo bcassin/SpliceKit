@@ -3,11 +3,18 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MODELS = ROOT / "Patcher/SpliceKit/Models"
+LOCAL_NETWORK_DESCRIPTION = (
+    "SpliceKit discovers nearby Vision Pro headsets on your local network "
+    "to send immersive preview video."
+)
+BONJOUR_SERVICE = "_ivtpreviewclient._tcp"
 
 
 class PatcherResourceTests(unittest.TestCase):
@@ -20,6 +27,7 @@ class PatcherResourceTests(unittest.TestCase):
         link = next(line for line in commands if line.endswith(" -o build/SpliceKit"))
         self.assertIn(" build/obj/RolesBasedMixer/RoleBus.o ", link)
         self.assertIn(" -framework CoreMIDI ", link)
+        self.assertIn("nm -arch all -u build/SpliceKit", build)
 
     def test_incremental_build_replaces_transcriber_sources_and_signs_the_bundled_binaries(self):
         with tempfile.TemporaryDirectory(prefix="SpliceKit resources ") as temp:
@@ -169,3 +177,69 @@ class PatcherResourceTests(unittest.TestCase):
                         check=True, capture_output=True, text=True,
                     )
                     self.assertRegex(signature.stderr, r"flags=[^\n]*\bruntime\b")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS app setup")
+class PatcherUsageDescriptionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="Patcher usage ")
+        cls.addClassCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        cls.probe = directory / "probe"
+        subprocess.run([
+            "xcrun", "swiftc", "-swift-version", "6", "-parse-as-library",
+            "-module-cache-path", directory / "modules",
+            "-import-objc-header", MODELS / "Patcher-Bridging-Header.h",
+            MODELS / "PatcherSetup.swift", MODELS / "ShellHelpers.swift",
+            MODELS / "PatchInstallation.swift", MODELS / "PatchRecovery.swift",
+            MODELS / "PatchContents.swift",
+            ROOT / "Tests/PatcherSetupProbe.swift", "-o", cls.probe,
+        ], check=True)
+
+    def run_update_usage(self, initial_plist):
+        with tempfile.TemporaryDirectory(prefix="Usage app ") as temp:
+            app = Path(temp) / "FCP.app"
+            plist = app / "Contents/Info.plist"
+            plist.parent.mkdir(parents=True)
+            plist.write_bytes(plistlib.dumps(initial_plist, fmt=plistlib.FMT_XML))
+            subprocess.run([self.probe, "update-usage", app], check=True, capture_output=True, text=True)
+            first = plistlib.loads(plist.read_bytes())
+            # Running a second time must be idempotent without duplicating services.
+            subprocess.run([self.probe, "update-usage", app], check=True, capture_output=True, text=True)
+            second = plistlib.loads(plist.read_bytes())
+            return first, second
+
+    def test_fresh_plist_receives_local_network_and_bonjour_keys(self):
+        first, second = self.run_update_usage({
+            "CFBundleIdentifier": "com.apple.FinalCut",
+            "CFBundleExecutable": "Final Cut Pro",
+        })
+        for info in (first, second):
+            self.assertEqual(info["NSLocalNetworkUsageDescription"], LOCAL_NETWORK_DESCRIPTION)
+            self.assertEqual(info["NSBonjourServices"], [BONJOUR_SERVICE])
+            self.assertIn("NSSpeechRecognitionUsageDescription", info)
+            self.assertIn("NSCameraUsageDescription", info)
+            self.assertIn("NSMicrophoneUsageDescription", info)
+
+    def test_existing_local_network_description_and_bonjour_services_are_preserved(self):
+        custom_description = "Custom local network access description."
+        first, second = self.run_update_usage({
+            "CFBundleIdentifier": "com.apple.FinalCut",
+            "NSLocalNetworkUsageDescription": custom_description,
+            "NSBonjourServices": ["_airplay._tcp", "_raop._tcp"],
+        })
+        for info in (first, second):
+            self.assertEqual(info["NSLocalNetworkUsageDescription"], custom_description)
+            self.assertEqual(info["NSBonjourServices"], ["_airplay._tcp", "_raop._tcp", BONJOUR_SERVICE])
+
+    def test_existing_bonjour_service_is_not_duplicated(self):
+        custom_description = "Already configured description."
+        first, second = self.run_update_usage({
+            "CFBundleIdentifier": "com.apple.FinalCut",
+            "NSLocalNetworkUsageDescription": custom_description,
+            "NSBonjourServices": ["_other._tcp", BONJOUR_SERVICE, "_third._tcp"],
+        })
+        for info in (first, second):
+            self.assertEqual(info["NSLocalNetworkUsageDescription"], custom_description)
+            self.assertEqual(info["NSBonjourServices"], ["_other._tcp", BONJOUR_SERVICE, "_third._tcp"])
