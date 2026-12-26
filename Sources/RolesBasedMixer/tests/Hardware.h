@@ -193,6 +193,90 @@ static void hardwareTests(void) {
         surfacePacket(0x90, 0x10, 127); // A fresh press still works on the new mapping.
         return !clip.isPlaybackEnabled;
     });
+    surfaceTest("MIDI queued while no project is open does nothing in the next one", ^BOOL{
+        for (int partial = 0; partial < 2; ++partial) {
+            host = nil; ++gRBGen; rr_poll();
+            if (gRRKey || gMCUid[0]) return FAILED;
+            const uint8_t mute[] = {0x90, 0x10, 127};
+            mc_bytes(mute, partial ? 2 : 3);
+            project(YES); host.playheadTime = kCMTimeZero; host.undoManager.groupsByEvent = NO;
+            rr_poll();
+            if (partial) mc_bytes(mute + 2, 1); // the rest of a press that began before
+            mc_drain();
+            FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+            if (!clip.isPlaybackEnabled) return FAILED;
+            surfacePacket(0x90, 0x10, 127);
+            if (clip.isPlaybackEnabled) return FAILED;
+        }
+        return YES;
+    });
+    surfaceTest("a handshake reply queued across a project switch still connects the surface", ^BOOL{
+        const uint8_t confirmed[] = {0xf0, 0, 0, 0x66, 0x14, 0x03, 0xf7}, mute[] = {0x90, 0x10, 127};
+        for (int split = 0; split < 2; ++split) {
+            gMCOnline = NO;
+            mc_bytes(mute, sizeof mute); mc_bytes(confirmed, split ? 4 : sizeof confirmed);
+            project(YES); host.playheadTime = kCMTimeZero;
+            rr_poll();
+            if (split) mc_bytes(confirmed + 4, sizeof confirmed - 4);
+            mc_drain();
+            if (!gMCOnline || !clipOn(rbm_clipFor(rbm_root(), @"dialogue"))) return FAILED;
+        }
+        // A closed connection takes its handshake with it.
+        gMCOnline = NO; mc_bytes(confirmed, sizeof confirmed); mc_discardInput(YES); mc_drain();
+        return !gMCOnline;
+    });
+    surfaceTest("a touch release arriving at a full queue still frees the fader", ^BOOL{
+        for (int positions = 0; positions < 2; ++positions) {
+            surfacePacket(0x90, 0x68, 127);
+            if (!gMC[0].touch) return FAILED;
+            // Final Cut is busy: unmapped strips, or buttons without a function, fill the queue.
+            for (int i = 0; i < 2100; ++i) {
+                const uint8_t moved[] = {i % 2 ? 0xe5 : 0xb0, i % 2 ? i & 0x7f : 0x16, 1}, button[] = {0x90, 0x60, 127};
+                mc_bytes(positions ? moved : button, 3);
+            }
+            const uint8_t release[] = {0x80, 0x68, 0}, press[] = {0x90, 0x10, 127};
+            NSArray *before = [gMCQ copy];
+            mc_bytes(press, sizeof press); if (before.count != 2000 || ![gMCQ isEqual:before]) return FAILED;
+            mc_bytes(release, sizeof release);
+            NSArray *want = [positions ? [before subarrayWithRange:NSMakeRange(0, 1999)] : before
+                arrayByAddingObject:[NSData dataWithBytes:release length:sizeof release]];
+            if (![gMCQ isEqual:want]) return FAILED;
+            mc_drain();
+            if (gMC[0].touch || !clipOn(rbm_clipFor(rbm_root(), @"dialogue"))) return FAILED;
+            gMCOut = gMCDst = 1; surfaceOutput = [NSMutableArray array];
+            rr_poll();
+            BOOL followed = NO;
+            for (NSData *packet in surfaceOutput) if (*(const uint8_t *)packet.bytes == 0xe0) followed = YES;
+            gMCOut = 0; surfaceOutput = nil;
+            if (!followed) return FAILED;
+        }
+        return YES;
+    });
+    surfaceTest("a mute nobody can read is shown as unknown, not as a dark lamp alone", ^BOOL{
+        BOOL (^shows)(int, NSString *) = ^(int strip, NSString *text) {
+            NSString *label = [[NSString alloc] initWithBytes:gMCLcd + 56 + strip * 7 length:6 encoding:NSASCIIStringEncoding];
+            return [[label stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] isEqual:text]; };
+        void (^poll)(void) = ^{ for (int i = 0; i < 12; ++i) rr_poll(); }; // the state is read at 2 Hz
+        FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+        poll(); if (!shows(0, @"-6.0") || gMCLed[0x10]) return FAILED;
+        clip.throwPlayback = YES; poll();
+        if (!shows(0, @"Mute?") || !shows(1, @"Mute?")) return FAILED;
+        clip.throwPlayback = NO; poll();
+        if (!shows(0, @"-6.0")) return FAILED;
+        gRRMutes = @{@"muted":[NSSet set], @"pending":[NSSet setWithObject:@"alice"]}; // one strip waits to be restored
+        mc_refresh(gRROrder);
+        if (!shows(0, @"-6.0") || !shows(1, @"Mute?")) return FAILED;
+        gRRMutes = @{@"muted":[NSSet setWithObject:@"alice"], @"pending":[NSSet setWithObject:@"alice"]};
+        mc_refresh(gRROrder);
+        return shows(1, @"Mute?") && gMCLed[0x11] == 0x7f;
+    });
+    surfaceTest("a fader pulled to the bottom is kept when Final Cut stores its own lowest level", ^BOOL{
+        dialogue().storedGain = ^(double v) { return MAX(v, rbm_lin(-96)); };
+        surfacePacket(0x90, 0x68, 127);
+        surfacePacket(0xe0, 0, 0);
+        surfacePacket(0x80, 0x68, 0);
+        return dialogue().gain == rbm_lin(-96) && !gEditDepth && host.undoManager.canUndo && !dialogue().points.count;
+    });
     surfaceTest("record arm does not follow the same role ID into another project", ^BOOL{
         surfacePacket(0x90, 0x00, 127);
         if (![RBBusModel isArmedForRole:@"dialogue"]) return FAILED;

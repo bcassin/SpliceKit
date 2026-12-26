@@ -306,6 +306,8 @@ static void rbg_enforceNow(void) {
     } @catch (id e) { rb_log(@"enforce exception %@", e); }
 }
 static void rbg_scheduleEnforce(void) {
+    // An undo group can close on another thread. The flags belong to the main one.
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ rbg_scheduleEnforce(); }); return; }
     if (gEnfPending || gEnforcing) return; gEnfPending = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbg_enforceNow(); });
 }
@@ -317,47 +319,57 @@ static void rbg_sanitizeMixes(id root) {
 }
 // Mute is Disable on the mix clip. Final Cut does not rebuild a playing stream
 // for that, so without this the change is only heard after stopping and playing
-// again. Compare the disabled mixes after every project edit (M, Disable, undo,
-// redo, hardware) and rebuild when they changed. A different number of mixes is
-// Show or Hide, which keeps what is heard. Mixes that cannot be read are not an
-// empty list: keep the last known state and let the next look make up the edit.
+// again. Compare the mixes after every project edit (M, Disable, undo, redo,
+// hardware) and rebuild when one that was there before went on or off. A mix that
+// came or went is Show or Hide, which keeps what is heard. Mixes that cannot be
+// read are not an empty list: keep the last known state and let the next look
+// make up the edit. An edit made while the mixer is busy waits the same way.
 static BOOL gRBNBusy; // RoleBusNative.m
 static NSString *gMuteProject;
-static NSUInteger gMuteCount;
-static NSSet *gMuteClips;
+static NSDictionary<NSString *, NSNumber *> *gMuteStates; // mix UID -> on
 static BOOL gMutePending, gMuteRetry;
 static void rbg_muteLook(BOOL edit) {
+    if (gEnabled && rb_idleHere()) return; // inside a clip, or a copy being converted: nothing to compare
     id root = gEnabled ? rbm_root() : nil;
     NSString *project = root ? seqKeyOf(root) : nil;
-    if (!project) { gMuteProject = nil; gMuteClips = nil; gMuteRetry = NO; return; }
+    if (!project) { gMuteProject = nil; gMuteStates = nil; gMuteRetry = NO; return; }
     NSArray *records = scanBusClips(root);
-    if (!records) { gMuteRetry |= edit; return; }
-    edit |= gMuteRetry; gMuteRetry = NO;
-    NSUInteger count = 0;
-    NSMutableSet *off = [NSMutableSet set];
+    NSMutableDictionary *states = records ? [NSMutableDictionary dictionary] : nil;
     for (NSDictionary *mix in records) {
-        if (mix[@"conflict"]) continue;
-        count++;
-        NSString *uid = busKeyOfClip(mix[@"clip"]);
-        if (uid && !clipOn(mix[@"clip"])) [off addObject:uid];
+        NSString *uid = mix[@"conflict"] ? nil : busKeyOfClip(mix[@"clip"]);
+        if (!uid) continue;
+        NSNumber *on = rb_playback(mix[@"clip"]);
+        if (!on) { states = nil; break; }
+        states[uid] = @(on.boolValue && (!states[uid] || [states[uid] boolValue]));
     }
-    BOOL changed = [project isEqual:gMuteProject] && count == gMuteCount && ![off isEqual:gMuteClips];
-    gMuteProject = project; gMuteCount = count; gMuteClips = off;
+    if (!states) { gMuteRetry |= edit; return; }
+    edit |= gMuteRetry; gMuteRetry = NO;
+    BOOL changed = NO;
+    if ([project isEqual:gMuteProject])
+        for (NSString *uid in states) if (gMuteStates[uid] && ![gMuteStates[uid] isEqual:states[uid]]) changed = YES;
+    gMuteProject = project; gMuteStates = states;
     if (!edit || !changed) return;
     gRBGen++;
     rbRefreshLiveMix();
     if (rbm_rebuild()) rb_log(@"mute: changed during playback, stream rebuilt");
 }
 static void rbg_muteSoon(void) {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ rbg_muteSoon(); }); return; }
     if (gMutePending || !gEnabled) return;
     gMutePending = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         gMutePending = NO;
-        if (gOwnEdit || gEnforcing || gRBNBusy) return;
+        if (gOwnEdit || gEnforcing || gRBNBusy) { gMuteRetry = YES; return; }
         @try { rbg_muteLook(YES); } @catch (id e) { rb_log(@"mute check exception %@", e); }
     });
 }
-static void rbg_pollMixes(void) { if (!gOwnEdit && !gEnforcing && !gMutePending) rbg_muteLook(NO); id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
+// Another project opened. Read its mixes before the first mute, not at the next
+// poll. A waiting edit keeps its turn, so this look cannot swallow it.
+static void rbg_muteBaseline(void) {
+    if (gOwnEdit || gEnforcing || gRBNBusy) return;
+    @try { rbg_muteLook(gMutePending); } @catch (id e) { rb_log(@"mute check exception %@", e); }
+}
+static void rbg_pollMixes(void) { if (!gOwnEdit && !gEnforcing && !gRBNBusy && !gMutePending) rbg_muteLook(NO); id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
 static NSArray *rbg_installObservers(void) {
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     NSMutableArray *observers = [NSMutableArray array];
@@ -369,6 +381,11 @@ static NSArray *rbg_installObservers(void) {
         [observers addObject:[center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
             if (rbIsProjectUndo(n)) rbg_muteSoon();
         }]];
+    // Read at once, and again when Final Cut has finished switching.
+    [observers addObject:[center addObserverForName:@"activeRootItemDidChange" object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if (NSThread.isMainThread) rbg_muteBaseline();
+        dispatch_async(dispatch_get_main_queue(), ^{ rbg_muteBaseline(); });
+    }]];
     return observers;
 }
 

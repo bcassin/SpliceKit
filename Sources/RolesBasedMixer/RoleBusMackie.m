@@ -106,7 +106,7 @@ static void mc_discardInput(BOOL disconnect);
 
 static void mc_clearMapping(void) {
     mc_finishTouches();
-    if (gRRKey) mc_discardInput(NO);
+    mc_discardInput(NO); // also without a project: those presses were not meant for the next one
     for (int i = 0; i < 9; ++i) {
         gMCUid[i] = nil;
         gMC[i].touch = gMC[i].block = NO;
@@ -264,6 +264,8 @@ static void mc_refresh(NSArray *order) {
         mc_put(lcd, i * 7, 6, mc_short(strip[@"name"]));
         double dB = [v[@"levelDB"] doubleValue];
         NSString *label = dB <= -99 ? @"-inf" : [NSString stringWithFormat:@"%.1f", fabs(dB) < 0.05 ? 0.0 : dB];
+        // A dark Mute lamp says that the mix is heard. Say so when nobody can tell.
+        if ([v[@"unknown"] boolValue]) label = @"Mute?";
         if (m->panT && now - m->panT < 1.5)
             label = fabs(pan) < 0.5 ? @"C" : [NSString stringWithFormat:@"%@%.0f", pan < 0 ? @"L" : @"R", fabs(pan)];
         mc_put(lcd, 56 + i * 7, 6, label);
@@ -369,11 +371,16 @@ static NSMutableData *gMCSx;
 static uint8_t gMCMessage[3];
 static int gMCHave, gMCNeed;
 
+// Another project drops the strips' messages, whole or partial. The surface's
+// own handshake (SysEx) belongs to the connection and ends only with that.
 static void mc_discardInput(BOOL disconnect) {
     os_unfair_lock_lock(&gMCLock);
-    if (disconnect) ++gMCConnection;
     gMCHave = gMCNeed = 0;
-    gMCQ = nil; gMCSx = nil;
+    if (disconnect) {
+        ++gMCConnection;
+        gMCQ = nil; gMCSx = nil;
+    } else for (NSUInteger i = gMCQ.count; i--;)
+        if (*(const uint8_t *)gMCQ[i].bytes != 0xF0) [gMCQ removeObjectAtIndex:i];
     os_unfair_lock_unlock(&gMCLock);
 }
 
@@ -410,7 +417,17 @@ static void mc_push(NSData *message) {
     uint8_t status = *(const uint8_t *)message.bytes;
     NSData *last = gMCQ.lastObject;
     if ((status & 0xF0) == 0xE0 && last && *(const uint8_t *)last.bytes == status) [gMCQ removeLastObject];
-    if (gMCQ.count < 2000) [gMCQ addObject:message];
+    if (gMCQ.count >= 2000) {
+        // A lost release would leave the fader held, and its motor still. A
+        // touch takes the place of the newest position or knob turn instead.
+        uint8_t type = status & 0xF0, note = message.length > 1 ? ((const uint8_t *)message.bytes)[1] : 0;
+        if ((type != 0x90 && type != 0x80) || note < 0x68 || note > 0x70) return;
+        for (NSUInteger i = gMCQ.count; i--;) {
+            uint8_t queued = *(const uint8_t *)gMCQ[i].bytes & 0xF0;
+            if (queued == 0xE0 || queued == 0xB0) { [gMCQ removeObjectAtIndex:i]; break; }
+        }
+    }
+    [gMCQ addObject:message];
 }
 
 static void mc_bytes(const uint8_t *bytes, NSUInteger count) {

@@ -147,12 +147,49 @@ static NSXMLDocument *fixtureNestedExport(void) {
     return doc;
 }
 static BOOL fixtureExportStatus(NSXMLDocument *doc, BOOL want) {
-    BOOL verified = !want;
-    NSString *check = rbn2_checkDocument(doc, @"Edit", &verified);
+    BOOL verified = !want, differs = NO;
+    NSString *check = rbn2_checkDocument(doc, @"Edit", &verified, &differs);
     NSString *result = rbn2_result(@"Copy", @"Original", @"", check, verified);
     return verified == want && (want ? [result hasPrefix:@"Created"] :
         ([result hasPrefix:@"UNVERIFIED"] && [result containsString:@"Do not use"] && ![result containsString:@"Created"]));
 }
+static NSXMLElement *fixtureXML(NSString *xml) {
+    // The options of the production export reader, which keep every text node.
+    return [[[NSXMLDocument alloc] initWithXMLString:xml options:NSXMLNodePreserveAll error:nil] rootElement];
+}
+// Whether two spellings read as the same edit, on a clip in the timeline and
+// inside a compound clip. The two use different canonical texts.
+static BOOL fixtureReadsSame(NSString *before, NSString *after, BOOL same) {
+    NSXMLDocument *doc = fixtureNestedExport();
+    NSXMLElement *was = fixtureXML(before), *now = fixtureXML(after); [was detach]; [now detach];
+    [[[gRBN2OrigSeq nodesForXPath:@".//asset-clip" error:nil] firstObject] addChild:was];
+    [[[doc nodesForXPath:@"//media[@id='m2']//asset-clip" error:nil] firstObject] addChild:now];
+    if (!was || !now || !fixtureExportStatus(doc, same)) return FAILED;
+    NSString *(^nested)(NSString *) = ^NSString *(NSString *xml) {
+        return rbn_idsig(fixtureXML([NSString stringWithFormat:@"<resources><effect id='p' uid='Look'/><media id='n' uid='Nested'><sequence><spine>"
+            "<clip name='Clip' offset='0s' duration='9s'>%@</clip></spine></sequence></media></resources>", xml]))[@"n"];
+    };
+    NSString *a = nested(before), *b = nested(after);
+    return a && b && [a isEqual:b] == same ? YES : FAILED;
+}
+// Final Cut's exporter, as far as the delayed check uses it. Without a block
+// there is no export task, as when the class is missing.
+static NSString *(^fixtureExport)(void);
+@interface FFXMLExportOptions : NSObject
+@end
+@implementation FFXMLExportOptions
+- (id)initWithUserDefaults { return [self init]; }
+- (void)setVersion:(long long)v {}
+@end
+@interface FFXMLTranslationTask : NSObject
+@property id error;
+@end
+@implementation FFXMLTranslationTask
++ (id)translationTaskForClips:(NSArray *)clips { return fixtureExport ? [self new] : nil; }
+- (BOOL)exportToFile:(NSURL *)url withOptions:(id)options {
+    return [fixtureExport() writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+@end
 static void nativeTests(void) {
     test("Duplicate and move keep pending audio through an empty destination journal, reopen and confirmed retry", ^BOOL{
         for (int move = 0; move < 2; ++move) {
@@ -995,6 +1032,144 @@ static void nativeTests(void) {
         }
         return YES;
     });
+    test("Native Mix compares the exact text of titles and notes, however the export splits or indents it", ^BOOL{
+        NSString *title = @"<title name='Name' lane='1' offset='1s' duration='2s'><text>%@</text><text-style-def id='ts1'><text-style fontSize='90'/></text-style-def></title>";
+        NSString *(^run)(NSString *) = ^(NSString *text) { return [NSString stringWithFormat:title, [NSString stringWithFormat:@"<text-style ref='ts1'>%@</text-style>", text]]; };
+        NSArray *cases = @[
+            @[run(@"Hello"), run(@"Hello"), @YES], @[run(@"Hello"), run(@"Hello "), @NO], @[run(@"Hello"), run(@" Hello"), @NO],
+            @[run(@"Hello"), run(@"Hello\n"), @NO], @[run(@"Hello World"), run(@"Hello\nWorld"), @NO], @[run(@"Hello&#10;"), run(@"Hello&#32;"), @NO],
+            @[run(@"&#32;"), run(@""), @NO], @[run(@"&#32;"), run(@"&#32;"), @YES],
+            @[run(@"Hello "), run(@"Hel<!-- split -->lo "), @YES], @[run(@"Hello "), run(@"<![CDATA[Hel]]>lo "), @YES], @[run(@"Hello "), run(@"<![CDATA[Hello]]>"), @NO],
+            @[[NSString stringWithFormat:title, @"Hello "], [NSString stringWithFormat:title, @"Hello"], @NO],
+            @[run(@"Hello"), [NSString stringWithFormat:title, @"&#10;   <text-style ref='ts1'>Hello</text-style>&#10;  "], @YES],
+            @[@"<note>Check this </note>", @"<note>Check this</note>", @NO], @[@"<note>Check this </note>", @"<note>Check this </note>", @YES],
+            @[@"<filter-video ref='p'><data key='state'>QUJD</data></filter-video>", @"<filter-video ref='p'><data key='state'>&#10;    QUJD&#10;  </data></filter-video>", @YES],
+            @[@"<filter-video ref='p'><data key='state'>QUJD</data></filter-video>", @"<filter-video ref='p'><data key='state'>QUJE</data></filter-video>", @NO],
+        ];
+        for (NSArray *c in cases) if (!fixtureReadsSame(c[0], c[1], [c[2] boolValue])) return FAILED;
+        return YES;
+    });
+    test("Native Mix reads a time only where FCPXML keeps one, never in a name or a value", ^BOOL{
+        NSArray *cases = @[
+            @[@"<keyword start='0s' duration='5s' value='1S'/>", @"<keyword start='0s' duration='5s' value='2/2s'/>", @NO],
+            @[@"<keyword start='0s' duration='5s' value='1S'/>", @"<keyword start='0s' duration='5s' value='1s'/>", @YES],
+            @[@"<marker start='1s' duration='1/24s' value='1s'/>", @"<marker start='1s' duration='1/24s' value='2/2s'/>", @NO],
+            @[@"<marker start='1s' duration='1/24s' value='1s'/>", @"<marker start='24/24s' duration='2/48s' value='1s'/>", @YES],
+            @[@"<filter-video ref='p' name='1s'/>", @"<filter-video ref='p' name='2/2s'/>", @NO],
+            @[@"<filter-video ref='p'><param name='Text' value='1s'/></filter-video>", @"<filter-video ref='p'><param name='Text' value='2/2s'/></filter-video>", @NO],
+            @[@"<timeMap><timept time='0s' value='0s'/><timept time='10s' value='5s'/></timeMap>", @"<timeMap><timept time='0/24s' value='0s'/><timept time='240/24s' value='120/24s'/></timeMap>", @YES],
+            @[@"<timeMap><timept time='0s' value='0s'/><timept time='10s' value='5s'/></timeMap>", @"<timeMap><timept time='0s' value='0s'/><timept time='10s' value='121/24s'/></timeMap>", @NO],
+            @[@"<marker start='1s' value='Go'/>", @"<marker start='1/0s' value='Go'/>", @NO],      // not a time, so its text is compared
+        ];
+        for (NSArray *c in cases) if (!fixtureReadsSame(c[0], c[1], [c[2] boolValue])) return FAILED;
+        for (NSString *name in @[@"frameDuration", @"start", @"duration", @"offset", @"tcStart", @"time", @"audioStart", @"audioDuration", @"inTime", @"outTime", @"posterOffset"]) {
+            NSString *(^with)(NSString *) = ^(NSString *time) { return [NSString stringWithFormat:@"<marker value='Go' %@='%@'/>", name, time]; };
+            if (!fixtureReadsSame(with(@"1s"), with(@"24/24s"), YES) || !fixtureReadsSame(with(@"1s"), with(@"25/24s"), NO)) return FAILED;
+        }
+        return YES;
+    });
+    test("a moved, resized or faded Native Mix compound is never verified, at the Master or the submix", ^BOOL{
+        NSArray *cases = @[
+            @[@"<adjust-transform/>", @YES], @[@"<adjust-transform enabled='1' position='0 0' scale='1 1' rotation='0' anchor='0 0'/>", @YES],
+            @[@"<adjust-transform position='0.0 -0' scale='1.0 1.00'/>", @YES], @[@"<adjust-blend amount='1.0'/>", @YES],
+            @[@"<adjust-conform type='fill'/>", @YES], @[@"<note>Mix</note>", @YES],
+            @[@"<adjust-transform scale='1.2 1.2'/>", @NO], @[@"<adjust-transform scale='1 1.01'/>", @NO], @[@"<adjust-transform position='10 0'/>", @NO],
+            @[@"<adjust-transform rotation='5'/>", @NO], @[@"<adjust-transform anchor='0 3'/>", @NO], @[@"<adjust-transform enabled='0'/>", @NO],
+            @[@"<adjust-transform scale='1'/>", @NO], @[@"<adjust-transform scale='1 1 1'/>", @NO], @[@"<adjust-transform scale=''/>", @NO],
+            @[@"<adjust-transform tracking='t1'/>", @NO], @[@"<adjust-transform><param name='scale' value='1 1'/></adjust-transform>", @NO],
+            @[@"<adjust-blend amount='0.5'/>", @NO], @[@"<adjust-blend amount='0'/>", @NO], @[@"<adjust-blend mode='14'/>", @NO],
+            @[@"<adjust-blend><param name='amount'><keyframeAnimation/></param></adjust-blend>", @NO], @[@"<adjust-crop mode='trim'/>", @NO],
+        ];
+        for (int sub = 0; sub < 2; ++sub) for (NSArray *c in cases) {
+            NSXMLDocument *doc = fixtureNestedExport();
+            NSXMLElement *ref = [[doc nodesForXPath:sub ? @"//media[@id='m1']//ref-clip" : @"//project//ref-clip" error:nil] firstObject];
+            if (!fixtureExportStatus(doc, YES)) return FAILED;
+            NSXMLElement *setting = fixtureXML(c[0]); [setting detach]; [ref addChild:setting];
+            if (!fixtureExportStatus(doc, [c[1] boolValue])) return FAILED;
+        }
+        return YES;
+    });
+    test("storyline clips without an offset are compared by their place, with everything connected to them", ^BOOL{
+        NSString *spine = @"<spine><asset-clip ref='a' name='One' start='2s' duration='4s'><marker start='3s' duration='1/24s' value='Go'/>"
+            "<asset-clip ref='a' name='Over' lane='1' offset='3s' duration='1s'><filter-audio ref='q'/></asset-clip></asset-clip>"
+            "<transition name='Cross' duration='1s'/><asset-clip ref='a' name='Two' start='2s' duration='6s'><adjust-volume amount='-3dB'/>"
+            "<asset-clip ref='a' name='Over' lane='1' offset='3s' duration='1s'><filter-audio ref='p'/></asset-clip></asset-clip></spine>";
+        void (^edits[])(NSXMLElement *) = {
+            ^(NSXMLElement *s) {},
+            ^(NSXMLElement *s) { rbn_set([[s nodesForXPath:@"asset-clip[@name='Two']/adjust-volume" error:nil] firstObject], @"amount", @"-6dB"); },
+            ^(NSXMLElement *s) { rbn_set(rbn_descendants(s, @"filter-audio", nil).firstObject, @"ref", @"p"); },
+            ^(NSXMLElement *s) { NSArray *both = rbn_descendants(s, @"filter-audio", nil); rbn_set(both[0], @"ref", @"p"); rbn_set(both[1], @"ref", @"q"); }, // swapped between two clips
+            ^(NSXMLElement *s) { rbn_set(rbn_descendants(s, @"asset-clip", @"offset").firstObject, @"offset", @"2s"); },
+            ^(NSXMLElement *s) { [rbn_descendants(s, @"asset-clip", @"offset").firstObject detach]; },
+            ^(NSXMLElement *s) { [[s childAtIndex:0] detach]; },
+            ^(NSXMLElement *s) { [[s childAtIndex:1] detach]; },
+            ^(NSXMLElement *s) { [[s childAtIndex:2] detach]; },
+            ^(NSXMLElement *s) { NSXMLNode *first = [s childAtIndex:0]; [first detach]; [s addChild:first]; },
+            ^(NSXMLElement *s) { rbn_set((NSXMLElement *)[s childAtIndex:2], @"start", @"3s"); },
+            ^(NSXMLElement *s) { [s insertChild:[[s childAtIndex:0] copy] atIndex:0]; },
+        };
+        for (NSUInteger i = 0; i < sizeof edits / sizeof *edits; ++i) {
+            NSXMLDocument *doc = fixtureNestedExport();
+            NSXMLElement *inner = [[doc nodesForXPath:@"//media[@id='m2']/sequence" error:nil] firstObject];
+            for (NSXMLElement *sequence in @[gRBN2OrigSeq, inner]) {
+                NSXMLElement *now = fixtureXML(spine); [now detach];
+                [rbn_child(sequence, @"spine") detach]; [sequence addChild:now];
+                if (sequence == inner) edits[i](now);
+            }
+            if (!fixtureExportStatus(doc, !i)) return FAILED;
+            BOOL verified = NO, differs = NO; // refused by the comparison, not by the document
+            rbn2_checkDocument(doc, @"Edit", &verified, &differs);
+            if (differs != (i > 0)) return FAILED;
+        }
+        return YES;
+    });
+    test("Native Mix places clips by the time itself, so its spelling cannot fail the check and one frame does", ^BOOL{
+        for (NSString *name in @[@"start", @"duration"]) for (int moved = 0; moved < 2; ++moved) {
+            NSXMLDocument *doc = fixtureNestedExport();
+            NSXMLElement *clip = [[doc nodesForXPath:@"//media[@id='m2']//asset-clip" error:nil] firstObject];
+            NSXMLElement *original = [[gRBN2OrigSeq nodesForXPath:@".//asset-clip" error:nil] firstObject];
+            rbn_set(original, name, @"1s"); rbn_set(clip, name, moved ? @"25/24s" : @"24/24s");
+            if (!fixtureExportStatus(doc, !moved)) return FAILED;
+        }
+        return YES;
+    });
+    test("Native Mix reads keywords inside a compound clip as it reads them in the edit", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSXMLElement *res = rbn_child(doc.rootElement, @"resources");
+        NSXMLElement *nested = fixtureXML(@"<media id='n' uid='Nested'><sequence format='v' duration='10s'><spine><asset-clip ref='a' offset='0s' duration='10s'>"
+                                           "<keyword start='0s' duration='5s' value='Boat, Harbor'/></asset-clip></spine></sequence></media>");
+        [nested detach]; [res addChild:nested];
+        for (NSXMLElement *item in @[[[doc nodesForXPath:@"//media[@id='m2']//asset-clip" error:nil] firstObject], rbn_descendants(gRBN2OrigSeq, @"asset-clip", nil).firstObject]) {
+            [item setName:@"ref-clip"]; [item setChildren:@[]]; rbn_set(item, @"ref", @"n");
+        }
+        gRBN2OrigSig = rbn_idsig(res);
+        if (!fixtureExportStatus(doc, YES)) return FAILED;
+        NSXMLElement *keyword = rbn_descendants(nested, @"keyword", nil).firstObject;
+        rbn_set(keyword, @"value", @"boat, harbor");
+        if (!fixtureExportStatus(doc, YES)) return FAILED;
+        rbn_set(keyword, @"value", @"boat, bridge");
+        return fixtureExportStatus(doc, NO);
+    });
+    test("a title whose style is missing, defined twice or borrowed from another title is never verified", ^BOOL{
+        NSString *plain = @"<title name='Name' lane='1' offset='1s' duration='2s'><text><text-style ref='%@'>Big</text-style></text>%@</title>";
+        NSString *(^style)(NSString *, int) = ^(NSString *uid, int size) { return [NSString stringWithFormat:@"<text-style-def id='%@'><text-style fontSize='%d'/></text-style-def>", uid, size]; };
+        NSString *(^titled)(NSString *, NSString *) = ^(NSString *ref, NSString *inside) { return [NSString stringWithFormat:plain, ref, inside]; };
+        NSString *twice = titled(@"ts1", [style(@"ts1", 90) stringByAppendingString:style(@"ts1", 30)]);
+        NSString *dangling = titled(@"ts2", style(@"ts1", 90)), *undefined = titled(@"ts1", @"");
+        NSString *borrowed = titled(@"ts1", [style(@"ts1", 90) stringByAppendingString:titled(@"ts1", @"")]);
+        NSString *item = titled(@"ts1", [style(@"ts1", 90) stringByAppendingString:@"<video name='Shape' lane='1' offset='0s' duration='1s'><text><text-style ref='ts1'>Big</text-style></text></video>"]);
+        // The same broken title on both sides: equal text still proves nothing.
+        for (NSString *xml in @[twice, dangling, undefined, borrowed, item]) if (!fixtureReadsSame(xml, xml, NO)) return FAILED;
+        NSString *(^own)(NSString *, NSString *) = ^(NSString *outer, NSString *inner) {
+            return titled(outer, [style(outer, 90) stringByAppendingString:titled(inner, style(inner, 30))]); };
+        // The titles in an audition have no offset. Each still has its own styles.
+        NSString *(^picks)(NSString *, NSString *) = ^(NSString *a, NSString *b) {
+            NSString *both = [titled(a, style(a, 90)) stringByAppendingString:titled(b, style(b, 30))];
+            return [NSString stringWithFormat:@"<audition lane='1' offset='1s'>%@</audition>", [both stringByReplacingOccurrencesOfString:@" lane='1' offset='1s'" withString:@""]]; };
+        if (!fixtureReadsSame(picks(@"ts1", @"ts2"), picks(@"ts4", @"ts3"), YES)) return FAILED;
+        return fixtureReadsSame(own(@"ts1", @"ts2"), own(@"ts2", @"ts1"), YES) && fixtureReadsSame(own(@"ts1", @"ts2"), own(@"ts7", @"ts8"), YES) &&
+            fixtureReadsSame(titled(@"ts1", style(@"ts1", 90)), titled(@"ts1", style(@"ts1", 91)), NO);
+    });
     test("Effect settings match in any parameter order, but not with another value, nesting or curve", ^BOOL{
         NSData *(^xml)(NSString *) = ^(NSString *body) {
             return [[NSString stringWithFormat:@"<?xml version=\"1.0\"?>\n<!DOCTYPE ozxmlscene>\n<ozml><parameter name=\"EQ\" id=\"9\">%@</parameter></ozml>", body] dataUsingEncoding:NSUTF8StringEncoding]; };
@@ -1009,6 +1184,19 @@ static void nativeTests(void) {
         if ([want isEqual:rbm_parameterState(xml([[a stringByReplacingOccurrencesOfString:@"</parameter>" withString:b] stringByAppendingString:@"</parameter>"]))]) return FAILED;
         if ([rbm_parameterState(xml(points)) isEqual:rbm_parameterState(xml(swapped))]) return FAILED;
         if ([rbm_parameterState(xml([NSString stringWithFormat:@"%@<flags>1</flags>%@", a, b])) isEqual:rbm_parameterState(xml([NSString stringWithFormat:@"<flags>1</flags>%@%@", a, b]))]) return FAILED;
+        // Without an ID of its own, a parameter is known only by its place.
+        for (NSString *uid in @[@" id=\"1\"", @"", @" id=\"\""]) {
+            NSString *(^gain)(int) = ^(int v) { return [NSString stringWithFormat:@"<parameter name=\"Gain\"%@><curve value=\"%d\"/></parameter>", uid, v]; };
+            NSString *up = [gain(3) stringByAppendingString:gain(4)], *down = [gain(4) stringByAppendingString:gain(3)];
+            NSString *(^deep)(NSString *) = ^(NSString *body) { return [NSString stringWithFormat:@"<parameter name=\"Band\" id=\"7\">%@</parameter>", body]; };
+            if ([rbm_parameterState(xml(up)) isEqual:rbm_parameterState(xml(down))] || ![rbm_parameterState(xml(up)) isEqual:rbm_parameterState(xml(up))] ||
+                [rbm_parameterState(xml(deep(up))) isEqual:rbm_parameterState(xml(deep(down)))]) return FAILED;
+        }
+        // An instruction for the reader is not a parameter, whatever it is called.
+        NSString *note = @"<?parameter z?>";
+        id (^joined)(NSArray *) = ^(NSArray *parts) { return rbm_parameterState(xml([parts componentsJoinedByString:@""])); };
+        if (![joined(@[a, note, b]) isEqual:joined(@[b, note, a])] || [joined(@[a, note, b]) isEqual:joined(@[note, a, b])] ||
+            [joined(@[a, note, b]) isEqual:joined(@[a, b, note])]) return FAILED;
         NSData *broken = [@"<?xml broken" dataUsingEncoding:NSUTF8StringEncoding], *binary = [NSData dataWithBytes:"bplist00" length:8];
         return rbm_parameterState(broken) == broken && rbm_parameterState(binary) == binary && !rbm_parameterState(nil);
     });
@@ -1031,6 +1219,73 @@ static void nativeTests(void) {
         }
         memcpy(gRBNCheckWaits, saved, sizeof saved);
         return good;
+    });
+    test("the delayed check of a real conversion reads again only after a difference, and never exports a copy it lost", ^BOOL{
+        double saved[4]; memcpy(saved, gRBNCheckWaits, sizeof saved); memset(gRBNCheckWaits, 0, sizeof gRBNCheckWaits);
+        NSString *(^exported)(NSString *, NSString *, NSString *) = ^(NSString *amount, NSString *inner, NSString *active) {
+            return [NSString stringWithFormat:@"<fcpxml version='1.14'><resources><format id='v' frameDuration='1/24s'/><asset id='a' uid='asset' name='Clip'/>"
+                "<media id='m' name='%@'><sequence duration='10s' format='v'><spine><asset-clip ref='a' name='Clip' offset='0s' duration='10s'><adjust-volume amount='%@'/></asset-clip></spine></sequence></media></resources>"
+                "<library><event><project><sequence duration='10s' format='v'><spine><ref-clip ref='m' offset='0s' duration='10s'><audio-role-source role='dialogue' active='%@'/></ref-clip></spine></sequence></project></event></library></fcpxml>", inner, amount, active]; };
+        NSString *good = exported(@"-3dB", @"Native Edit", @"0"), *unsettled = exported(@"-6dB", @"Native Edit", @"0");
+        NSString *nesting = exported(@"-3dB", @"Other Edit", @"0"), *wrapper = exported(@"-3dB", @"Native Edit", @"1");
+        enum { NOTHING, MARKER, LIBRARY, LIBRARY_FIRST };
+        // {exports in order (the last repeats), what changes, expected exports, verified, text in the result}
+        NSArray *cases = @[
+            @[@[good], @(NOTHING), @1, @YES, @"Created"], @[@[unsettled, good], @(NOTHING), @2, @YES, @"Created"],
+            @[@[unsettled, unsettled, unsettled, good], @(NOTHING), @4, @YES, @"Created"], @[@[unsettled], @(NOTHING), @4, @NO, @"clip(s) differ"],
+            @[@[unsettled, good], @(MARKER), @1, @NO, @"could not be confirmed"], @[@[unsettled, good], @(LIBRARY), @1, @NO, @"could not be confirmed"],
+            @[@[good], @(LIBRARY_FIRST), @0, @NO, @"could not be confirmed"],
+            @[@[@"", good], @(NOTHING), @1, @NO, @"Could not export"], @[@[nesting, good], @(NOTHING), @1, @NO, @"not one compound"],
+            @[@[wrapper, good], @(NOTHING), @1, @NO, @"audio processing, routing"],
+        ];
+        @try {
+            for (NSArray *c in cases) {
+                FixtureProject *source = project(YES);
+                source.primaryObject.anchoredItems[0].localAudioEffects.gain = 1;
+                source.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
+                source.primaryObject.anchoredItems[2].isPlaybackEnabled = YES;
+                source.primaryObject.anchoredItems[2].localAudioEffects.gain = 1;
+                if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
+                NSString *why = nil;
+                NSDictionary *plan = rbn2_plan(rbm_root(), &why);
+                FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = source.URL; lib.projects = @[source];
+                NSMutableDictionary *ticket = [rbdup_capture(source, lib, YES) mutableCopy];
+                FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES; ticket[@"task"] = task;
+                task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+                FixtureProject *copy = project(NO); copy.URL = source.URL; copy.mediaIdentifier = @"mapped";
+                [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:source.persistentID];
+                lib.projects = @[source, copy]; host = source;
+                gRBNTransfer = ticket; gRBNPlan = plan; gRBN2Orig = source; gRBNBusy = YES;
+                NSXMLElement *root = fixtureXML(good), *res = rbn_child(root, @"resources");
+                gRBN2OrigSeq = [[[root nodesForXPath:@"resources/media/sequence" error:nil] firstObject] copy];
+                gRBN2OrigSig = rbn_idsig(res); gRBN2Format = rbn2_format(gRBN2OrigSeq, res);
+                NSString *path = rbdup_storeFile(copy);
+                NSArray *answers = c[0]; int change = [c[1] intValue];
+                __block NSUInteger exports = 0; __block BOOL held = YES;
+                fixtureExport = ^NSString *{
+                    held = held && gRBNBusy && gRBNPlan; // the check reads the plan until the conversion ends
+                    NSString *answer = answers[MIN(exports, answers.count - 1)]; ++exports;
+                    if (change == MARKER) dispatch_async(dispatch_get_main_queue(), ^{
+                        NSMutableDictionary *later = [[NSDictionary dictionaryWithContentsOfFile:path] mutableCopy];
+                        later[@"project"] = @"Renamed"; [later writeToFile:path atomically:YES]; });
+                    if (change == LIBRARY) dispatch_async(dispatch_get_main_queue(), ^{ lib.projects = @[]; });
+                    return answer.length ? answer : nil;
+                };
+                if (![plan[@"roles"][@"dialogue"][@"silent"] boolValue] || !rbn2_reserveCopy(copy, [FixtureEditor new])) return FAILED;
+                rbn2_convertCopy(copy, lib, @"Original", @"Native", plan[@"roles"], plan[@"subs"], nil, NO, NO, ^BOOL(NSString *step) { return YES; });
+                if (!gRBNBusy || exports) return FAILED;
+                if (change == LIBRARY_FIRST) lib.projects = @[];
+                NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:30]; // reached only by a failure, not by a slow disk
+                while (gRBNBusy && limit.timeIntervalSinceNow > 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, true);
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false); // a late extra read would show here
+                if (gRBNBusy || !held || exports != [c[2] unsignedIntegerValue] || [gRBNLast hasPrefix:@"Created"] != [c[3] boolValue] ||
+                    [gRBNLast hasPrefix:@"UNVERIFIED"] == [c[3] boolValue] || ![gRBNLast containsString:c[4]]) return FAILED;
+            }
+            return YES;
+        } @finally {
+            if (gRBNBusy) rbn_finish(@"fixture stopped", NO);
+            fixtureExport = nil; memcpy(gRBNCheckWaits, saved, sizeof saved);
+        }
     });
     test("an unavailable export is unverified and still bypasses the mixer on the native copy", ^BOOL{
         project(YES);

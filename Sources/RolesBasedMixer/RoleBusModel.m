@@ -234,19 +234,28 @@ static NSDictionary *rbm_curveState(id ch) {
 }
 // Final Cut saves an audio unit's settings as XML text and can write the same
 // parameters in another order for a copied effect. Compare them by content.
-// Only sibling <parameter> elements are reordered; everything else keeps its place.
-static void rbm_sortParameters(NSXMLElement *e) {
-    NSMutableArray<NSXMLNode *> *children = [e.children mutableCopy], *parameters = [NSMutableArray array];
+// Only sibling <parameter> elements are reordered, by their ID; everything else keeps its place.
+// NO: siblings without an ID of their own. Their order may be all that tells them apart.
+static BOOL rbm_sortParameters(NSXMLElement *e) {
+    NSMutableArray<NSXMLNode *> *children = [e.children mutableCopy];
+    NSMutableDictionary<NSString *, NSXMLNode *> *parameters = [NSMutableDictionary dictionary];
     NSMutableIndexSet *slots = [NSMutableIndexSet indexSet];
     for (NSUInteger i = 0; i < children.count; i++) {
-        NSXMLNode *n = children[i];
-        if ([n isKindOfClass:NSXMLElement.class]) rbm_sortParameters((NSXMLElement *)n);
-        if ([n.name isEqualToString:@"parameter"]) { [parameters addObject:n]; [slots addIndex:i]; }
+        NSXMLElement *n = (NSXMLElement *)children[i];
+        if (![n isKindOfClass:NSXMLElement.class]) continue;
+        if (!rbm_sortParameters(n)) return NO;
+        if (![n.name isEqualToString:@"parameter"]) continue;
+        [slots addIndex:i];
+        NSString *uid = [n attributeForName:@"id"].stringValue;
+        if (uid.length) parameters[uid] = n;
     }
-    if (parameters.count < 2) return;
-    [parameters sortUsingComparator:^(NSXMLNode *a, NSXMLNode *b) { return [a.XMLString compare:b.XMLString options:NSLiteralSearch]; }];
-    [children replaceObjectsAtIndexes:slots withObjects:parameters];
+    if (slots.count < 2) return YES;
+    if (parameters.count != slots.count) return NO;
+    NSMutableArray *sorted = [NSMutableArray array];
+    for (NSString *uid in [parameters.allKeys sortedArrayUsingComparator:^(NSString *a, NSString *b) { return [a compare:b options:NSLiteralSearch]; }]) [sorted addObject:parameters[uid]];
+    [children replaceObjectsAtIndexes:slots withObjects:sorted];
     [e setChildren:children];
+    return YES;
 }
 static id rbm_parameterState(id raw) {
     if (![raw isKindOfClass:NSData.class] || [raw length] < 5 || memcmp([raw bytes], "<?xml", 5)) return raw;
@@ -255,11 +264,10 @@ static id rbm_parameterState(id raw) {
     if (known) return known;
     NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:raw options:NSXMLNodeLoadExternalEntitiesNever error:nil];
     if (!doc.rootElement) return raw;       // unreadable: compare the bytes
-    rbm_sortParameters(doc.rootElement);
-    NSString *text = doc.rootElement.XMLString;
-    if (!text.length) return raw;
-    [cache setObject:text forKey:[raw copy]];
-    return text;
+    id state = rbm_sortParameters(doc.rootElement) ? doc.rootElement.XMLString : nil;
+    if (![state length]) state = [raw copy];
+    [cache setObject:state forKey:[raw copy]];
+    return state;
 }
 static NSArray *rbm_effectState(id effect) {
     NSString *identifier = str(msg0(effect, "effectID"));
@@ -387,25 +395,47 @@ static BOOL rbm_restore(id root, NSString *uuid, id snapObj) {
 // Playback does not read a plugin-owned stack live. Seeking to the current time (+0.05 s) rebuilds the root stream in
 // ~0.06 s while playing (proven 2026-11-16). Stopped: the next play builds a fresh stream, nothing to do.
 static BOOL gRBSkipRebuild;          // v604: set while committing a parameter-only effect change (the running AU already has it)
-static BOOL gRBRebuildLater;         // one rebuild waits for the current undo or redo to finish
+// Moving the playhead while Final Cut is still inside an undo or redo stops playback, so the rebuild waits until that is over.
+// Further requests during the same undo join the waiting one. It belongs to one timeline and project, and gives way to any
+// rebuild made in the meantime: another stream has nothing to make up, and a second jump would be heard.
+static BOOL gRBRebuildLater;
+static __weak id gRBRebuildTimeline;
+static NSString *gRBRebuildKey;
+static long gRBRebuildCount;         // counts rebuilds and waiting requests: a waiting one runs only while it is still the newest
+static int gRBRebuildTries = 40;     // 50 ms apart, then it is given up: the next play builds a fresh stream
+static BOOL rbm_rebuild(void);
+static BOOL rbm_undoRunning(void) { NSUndoManager *um = seqUndoManager(); return um.isUndoing || um.isRedoing; }
+static BOOL rbm_rebuildWaitsFor(id tl, NSString *key) {
+    return tl && gRBRebuildTimeline == tl && (gRBRebuildKey == key || [gRBRebuildKey isEqual:key]);
+}
+static void rbm_rebuildAfterUndo(long request, int tries) {
+    if (request != gRBRebuildCount) return;
+    @try {
+        if (!rbm_rebuildWaitsFor(activeTimeline(), seqKeyOf(rbm_root()))) { gRBRebuildLater = NO; return; }
+        if (rbm_undoRunning()) {
+            if (tries > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ rbm_rebuildAfterUndo(request, tries - 1); });
+            else { gRBRebuildLater = NO; rb_log(@"rebuild: undo did not finish, given up"); }
+            return;
+        }
+        gRBRebuildLater = NO;
+        rbm_rebuild();
+    } @catch (id e) { gRBRebuildLater = NO; rb_log(@"rebuild after undo exception %@", e); }
+}
 static BOOL rbm_rebuild(void) {
     if (gRBSkipRebuild) return NO;
     id tl = activeTimeline(); if (!tl) return NO;
     if (!bool0(tl, "isPlaying")) return NO;
-    // Moving the playhead while Final Cut is still inside an undo or redo stops playback, so the rebuild waits until that is over.
-    // Further requests during the same undo join the waiting one.
-    NSUndoManager *um = seqUndoManager();
-    if (um.isUndoing || um.isRedoing) {
-        if (gRBRebuildLater) return YES;
-        gRBRebuildLater = YES;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            gRBRebuildLater = NO;
-            @try { rbm_rebuild(); } @catch (id e) { rb_log(@"rebuild after undo exception %@", e); }
-        });
+    if (rbm_undoRunning()) {
+        NSString *key = seqKeyOf(rbm_root());
+        if (gRBRebuildLater && rbm_rebuildWaitsFor(tl, key)) return YES;
+        gRBRebuildLater = YES; gRBRebuildTimeline = tl; gRBRebuildKey = key;
+        long request = ++gRBRebuildCount;
+        dispatch_async(dispatch_get_main_queue(), ^{ rbm_rebuildAfterUndo(request, gRBRebuildTries); });
         return YES;
     }
-    CMTime now = ((CMTime(*)(id,SEL))objc_msgSend)(tl, SEL_("playheadTime"));
-    CMTime to = CMTimeAdd(now, CMTimeMake(now.timescale > 0 ? now.timescale / 20 : 1200, now.timescale > 0 ? now.timescale : 24000));
+    CMTime to = CMTimeAdd(((CMTime(*)(id,SEL))objc_msgSend)(tl, SEL_("playheadTime")), CMTimeMake(1, 20));
+    if (!CMTIME_IS_NUMERIC(to)) return NO;
+    gRBRebuildCount++; gRBRebuildLater = NO;
     ((void(*)(id,SEL,CMTime))objc_msgSend)(tl, SEL_("setPlayheadTime:"), to);
     return YES;
 }
@@ -786,6 +816,16 @@ static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what,
     return result;
 }
 // ---------- mutations ----------
+// A fixed margin would call -80 dB silence. Below unity the margin shrinks with the level. From -96 dB down, where the
+// mixer has nothing left to show, the host may keep its own lowest level or zero instead: that is silence too.
+static BOOL rbm_levelReached(id st, double lin) {
+    const double silence = rbm_lin(-96);
+    for (int t = 0; t <= 5; t += 5) {
+        double level = rbm_levelAt(st, t);
+        if (lin <= silence * 1.001 ? level > silence * 1.001 : fabs(level - lin) > MIN(1e-4, lin * .01)) return NO;
+    }
+    return YES;
+}
 static NSString *rbm_setConstant(id st, double dB) {
     dB = rb_clampDB(dB); if (isnan(dB)) { rb_log(@"rbm_setConstant: NaN dB skipped"); return @"NaN level skipped"; }
     if (rbm_keyCount(st) > 0) return @"bus has keyframes; give a time (setLevel:atSeconds:) or clear the keys first";
@@ -794,10 +834,9 @@ static NSString *rbm_setConstant(id st, double dB) {
     ((void(*)(id,SEL,double))objc_msgSend)(ch, SEL_("setInitialCurveDoubleValue:"), lin);
     { double rawAfter = ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), rbm_t(0));
       if (!isfinite(rawAfter) || !isfinite(rawBefore)) rb_log(@"rbm_setConstant DIAG: ch=%@ set %.5f lin: raw before=%f after=%f init=%f keys=%ld", [ch class], lin, rawBefore, rawAfter, ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("initialCurveDoubleValue")), rbm_keyCount(st)); }
-    if (fabs(rbm_levelAt(st, 0) - lin) > 1e-4 || fabs(rbm_levelAt(st, 5) - lin) > 1e-4)      // fall back to a plain set
+    if (!rbm_levelReached(st, lin))      // fall back to a plain set
         ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), lin, rbm_t(0), 0u);
-    if (rbm_keyCount(st) || fabs(rbm_levelAt(st, 0) - lin) > 1e-4 ||
-        fabs(rbm_levelAt(st, 5) - lin) > 1e-4) return @"constant level did not stick";
+    if (rbm_keyCount(st) || !rbm_levelReached(st, lin)) return @"constant level did not stick";
     return nil;
 }
 static BOOL rbm_deletePoint(id ch, CMTime time);

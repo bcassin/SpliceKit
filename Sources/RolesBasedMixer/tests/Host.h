@@ -88,6 +88,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property double gain;
 @property BOOL fillsParameters, dirty, refuseGain, refuseRemoval, throwOnInsert, noState, truncate;
 @property NSInteger dropInsert;
+@property (copy) double (^storedGain)(double); // what the host keeps of a new constant level
 @property NSArray *effects;
 @property NSMutableArray<NSArray<NSNumber *> *> *points;
 @property FixtureStack *surroundPannerEffect;
@@ -121,7 +122,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 - (id)audioLevelChannel { return self; }
 - (double)curveDoubleValueAtTime:(CMTime)t { return self.gain; }
 - (double)initialCurveDoubleValue { return self.gain; }
-- (void)setInitialCurveDoubleValue:(double)v { if (!self.refuseGain) self.gain = v; }
+- (void)setInitialCurveDoubleValue:(double)v { if (!self.refuseGain) self.gain = self.storedGain ? self.storedGain(v) : v; }
 - (id)channelState { return self.noState ? nil : @[@(self.gain), [self.points copy]]; }
 - (void)configureWithChannelState:(NSArray *)state {
     if (!self.refuseGain) { self.gain = [state[0] doubleValue]; self.points = [state[1] mutableCopy]; }

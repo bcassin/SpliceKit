@@ -50,7 +50,7 @@ static NSDictionary *rr_values(id root, NSString *uid, double t, NSSet *solo) {
     NSInteger m = rbx_muteState(root, uid, gRRMutes, &pending);
     NSInteger s = [uid isEqual:kMasterUID] ? 0 : rbx_soloState(root, uid, solo);
     return @{@"levelDB": @(dB), @"position": @(rr_dbToPos(dB)), @"pan": @(pan),
-             @"mute": @(m == 1), @"muteImplied": @(m == 2), @"solo": @(s == 1), @"soloImplied": @(s == 2),
+             @"mute": @(m == 1), @"muteImplied": @(m == 2), @"unknown": @(m < 0 || pending), @"solo": @(s == 1), @"soloImplied": @(s == 2),
              @"arm": @([rbg_armedRoles(root) containsObject:uid]), @"moving": @([move[@"held"] boolValue])};
 }
 
