@@ -236,14 +236,17 @@ static NSDictionary *rbm_curveState(id ch) {
 // parameters in another order for a copied effect. Compare them by content.
 // Only sibling <parameter> elements are reordered; everything else keeps its place.
 static void rbm_sortParameters(NSXMLElement *e) {
-    NSMutableArray *other = [NSMutableArray array], *parameters = [NSMutableArray array];
-    for (NSXMLNode *n in e.children) {
+    NSMutableArray<NSXMLNode *> *children = [e.children mutableCopy], *parameters = [NSMutableArray array];
+    NSMutableIndexSet *slots = [NSMutableIndexSet indexSet];
+    for (NSUInteger i = 0; i < children.count; i++) {
+        NSXMLNode *n = children[i];
         if ([n isKindOfClass:NSXMLElement.class]) rbm_sortParameters((NSXMLElement *)n);
-        [[n.name isEqualToString:@"parameter"] ? parameters : other addObject:n];
+        if ([n.name isEqualToString:@"parameter"]) { [parameters addObject:n]; [slots addIndex:i]; }
     }
     if (parameters.count < 2) return;
     [parameters sortUsingComparator:^(NSXMLNode *a, NSXMLNode *b) { return [a.XMLString compare:b.XMLString options:NSLiteralSearch]; }];
-    [e setChildren:[other arrayByAddingObjectsFromArray:parameters]];
+    [children replaceObjectsAtIndexes:slots withObjects:parameters];
+    [e setChildren:children];
 }
 static id rbm_parameterState(id raw) {
     if (![raw isKindOfClass:NSData.class] || [raw length] < 5 || memcmp([raw bytes], "<?xml", 5)) return raw;

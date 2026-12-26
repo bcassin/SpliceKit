@@ -979,7 +979,21 @@ static void nativeTests(void) {
         [same detach]; [clip addChild:bigger]; if (!fixtureExportStatus(doc, NO)) return FAILED;
         [bigger detach]; [clip addChild:same];
         rbn_set(same, @"ref", @"gone"); // a missing title effect is still an unavailable resource
-        return fixtureExportStatus(doc, NO);
+        if (!fixtureExportStatus(doc, NO)) return FAILED;
+        [same detach]; [[original elementsForName:@"title"].firstObject detach];
+        // Two styles: renumbering them is fine, swapping which text uses which is not.
+        NSString *two = @"<title name='Name' lane='1' offset='1s' duration='2s'><text><text-style ref='%@'>Big</text-style><text-style ref='%@'>Small</text-style></text>"
+                         "<text-style-def id='%@'><text-style fontSize='90'/></text-style-def><text-style-def id='%@'><text-style fontSize='30'/></text-style-def></title>";
+        NSXMLElement *(^styled)(NSArray *) = ^(NSArray *v) { return [[NSXMLElement alloc] initWithXMLString:[NSString stringWithFormat:two, v[0], v[1], v[2], v[3]] error:nil]; };
+        [original addChild:styled(@[@"ts1", @"ts2", @"ts1", @"ts2"])];
+        NSArray *cases = @[@[@"ts7", @"ts8", @"ts7", @"ts8"], @[@"ts2", @"ts1", @"ts2", @"ts1"],
+                           @[@"ts8", @"ts7", @"ts7", @"ts8"], @[@"ts7", @"ts7", @"ts7", @"ts8"], @[@"ts7", @"ts9", @"ts7", @"ts8"]];
+        for (NSUInteger i = 0; i < cases.count; i++) {
+            NSXMLElement *now = styled(cases[i]); [clip addChild:now];
+            if (!fixtureExportStatus(doc, i < 2)) return FAILED;
+            [now detach];
+        }
+        return YES;
     });
     test("Effect settings match in any parameter order, but not with another value, nesting or curve", ^BOOL{
         NSData *(^xml)(NSString *) = ^(NSString *body) {
@@ -994,6 +1008,7 @@ static void nativeTests(void) {
         if ([want isEqual:rbm_parameterState(xml(a))]) return FAILED;
         if ([want isEqual:rbm_parameterState(xml([[a stringByReplacingOccurrencesOfString:@"</parameter>" withString:b] stringByAppendingString:@"</parameter>"]))]) return FAILED;
         if ([rbm_parameterState(xml(points)) isEqual:rbm_parameterState(xml(swapped))]) return FAILED;
+        if ([rbm_parameterState(xml([NSString stringWithFormat:@"%@<flags>1</flags>%@", a, b])) isEqual:rbm_parameterState(xml([NSString stringWithFormat:@"<flags>1</flags>%@%@", a, b]))]) return FAILED;
         NSData *broken = [@"<?xml broken" dataUsingEncoding:NSUTF8StringEncoding], *binary = [NSData dataWithBytes:"bplist00" length:8];
         return rbm_parameterState(broken) == broken && rbm_parameterState(binary) == binary && !rbm_parameterState(nil);
     });
