@@ -49,7 +49,8 @@ static NSArray<NSXMLNode *> *rbn_resourceRefs(NSXMLElement *e) {
     rbn_walk(e, nodes);
     for (NSXMLElement *c in nodes)
         for (NSXMLNode *a in c.attributes)
-            if ([@[@"ref", @"format", @"dataLocator"] containsObject:a.name]) [out addObject:a];
+            // A title's text-style points at a text-style-def inside that title, not at a resource.
+            if (![c.name isEqualToString:@"text-style"] && [@[@"ref", @"format", @"dataLocator"] containsObject:a.name]) [out addObject:a];
     return out;
 }
 static NSXMLElement *rbn_el(NSString *name, NSDictionary *attrs) {
@@ -229,6 +230,7 @@ static void rbn_canonSorted(NSXMLElement *e, NSDictionary *sig, NSMutableString 
         if ([a.name isEqualToString:@"lane"] && rbn_isItem(e)) continue;      // the lane is part of the placement key (checked there)
         if ([e.name isEqualToString:@"param"] && [a.name isEqualToString:@"key"] && rbn_attr(e, @"name").length) continue;      // internal parameter number (renumbered on import; the name identifies it)
         if ([a.name hasSuffix:@"ole"]) { NSRange d = [v rangeOfString:@"."]; if (d.location != NSNotFound && [[v substringFromIndex:d.location + 1] caseInsensitiveCompare:[[v substringToIndex:d.location] stringByAppendingString:@"-1"]] == NSOrderedSame) v = [v substringToIndex:d.location]; }      // "x.x-1" = role x (its default subrole)
+        if ([e.name isEqualToString:@"keyword"] && [a.name isEqualToString:@"value"]) v = v.lowercaseString;      // Final Cut treats "Boat" and "boat" as one keyword and may export either spelling
         if (rbn_isTimeValue(v)) { RBNTime t = rbn_parse(v); v = [NSString stringWithFormat:@"%.6fs", (double)t.n / (double)t.d]; }      // rational spelling / rounding below a microsecond
         [at addObject:[NSString stringWithFormat:@"%@=%@", a.name, v]];
     }
@@ -1295,6 +1297,25 @@ static NSString *rbn2_check(id copySeq, NSString *innerName, BOOL *verified) {
     if (!doc) return [NSString stringWithFormat:@"Could not export the copy for comparison (%@).", err ?: @"no export"];
     return rbn2_checkDocument(doc, innerName, verified);
 }
+// Final Cut can still be settling the compound edit when the copy is first exported.
+// A few clips then show a video effect as on, off or missing, and the same copy
+// exported seconds later matches. Report a difference only if it is still there
+// after reading the copy again. `retry` is NO when another read cannot help.
+static double gRBNCheckWaits[] = { 2, 3, 6, 10 }; // seconds before each read
+static void rbn2_checkSettled(NSUInteger attempt, NSString *(^read)(BOOL *verified, BOOL *retry),
+                              void (^finish)(NSString *check, BOOL verified)) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gRBNCheckWaits[attempt] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL verified = NO, retry = NO;
+        NSString *check = read(&verified, &retry);
+        NSUInteger last = sizeof gRBNCheckWaits / sizeof *gRBNCheckWaits - 1;
+        if (!verified && retry && attempt < last) {
+            rb_log(@"native2: the check found differences, reading the copy again (%lu of %lu)", (unsigned long)attempt + 1, (unsigned long)last);
+            rbn2_checkSettled(attempt + 1, read, finish);
+            return;
+        }
+        finish(check, verified);
+    });
+}
 static NSString *rbn2_result(NSString *name, NSString *original, NSString *summary, NSString *check, BOOL verified) {
     if (!verified || !check.length)
         return [NSString stringWithFormat:@"UNVERIFIED Native Mix “%@”. Do not use this copy for delivery.\n%@\n\n%@",
@@ -1625,25 +1646,24 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     if (!rbn2_returnOriginal()) [notes addObject:@"Reopen the original project before continuing."];
     gRBNCopy = nil; // never navigate again during delayed verification
     NSString *summary = [notes componentsJoinedByString:@"\n"];
-    // 2026-12-05: export the copy for the check 2 s later. Exported right away (a long test project), 12 clips showed disabled video effects as enabled / missing;
-    // the same copy exported afterwards matched the original exactly (a transient state while Final Cut settles the compound edit).
     NSString *nn = newName;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        NSString *check = nil;
-        BOOL verified = NO;
+    rbn2_checkSettled(0, ^NSString *(BOOL *verified, BOOL *retry) {
         @try {
             // Keep native=YES even on an inconclusive export. It protects
             // the copy from having the compound effects applied twice.
-            check = rbn2_check(seq, innerName, &verified);
+            NSString *check = rbn2_check(seq, innerName, verified);
             if (!rbn2_markerHolds(pr, seq, lib, sf, committed) ||
                 !rbn2_verifyMix(msg0(seq, "primaryObject"), roleB, subB, masterStack, masterSilent)) {
-                verified = NO;
-                check = @"The copy, its Native Mix marker or its committed mix could not be confirmed.";
+                *verified = NO;
+                return @"The copy, its Native Mix marker or its committed mix could not be confirmed.";
             }
+            *retry = YES;
+            return check;
         } @catch (NSException *e) {
-            verified = NO;
-            check = [NSString stringWithFormat:@"Could not verify the edit (%@).", e.reason];
+            *verified = NO; *retry = NO;
+            return [NSString stringWithFormat:@"Could not verify the edit (%@).", e.reason];
         }
+    }, ^(NSString *check, BOOL verified) {
         rbn_finish(rbn2_result(nn, origName, summary, check, verified), alert);
     });
 }

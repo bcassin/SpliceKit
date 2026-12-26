@@ -232,9 +232,35 @@ static NSDictionary *rbm_curveState(id ch) {
     if (!isfinite(initial) || !isfinite(zero)) return nil;
     return @{@"initial": @(initial), @"zero": @(zero), @"points": points, @"state": state};
 }
+// Final Cut saves an audio unit's settings as XML text and can write the same
+// parameters in another order for a copied effect. Compare them by content.
+// Only sibling <parameter> elements are reordered; everything else keeps its place.
+static void rbm_sortParameters(NSXMLElement *e) {
+    NSMutableArray *other = [NSMutableArray array], *parameters = [NSMutableArray array];
+    for (NSXMLNode *n in e.children) {
+        if ([n isKindOfClass:NSXMLElement.class]) rbm_sortParameters((NSXMLElement *)n);
+        [[n.name isEqualToString:@"parameter"] ? parameters : other addObject:n];
+    }
+    if (parameters.count < 2) return;
+    [parameters sortUsingComparator:^(NSXMLNode *a, NSXMLNode *b) { return [a.XMLString compare:b.XMLString options:NSLiteralSearch]; }];
+    [e setChildren:[other arrayByAddingObjectsFromArray:parameters]];
+}
+static id rbm_parameterState(id raw) {
+    if (![raw isKindOfClass:NSData.class] || [raw length] < 5 || memcmp([raw bytes], "<?xml", 5)) return raw;
+    static NSCache *cache; static dispatch_once_t once; dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 256; });
+    id known = [cache objectForKey:raw];
+    if (known) return known;
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:raw options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    if (!doc.rootElement) return raw;       // unreadable: compare the bytes
+    rbm_sortParameters(doc.rootElement);
+    NSString *text = doc.rootElement.XMLString;
+    if (!text.length) return raw;
+    [cache setObject:text forKey:[raw copy]];
+    return text;
+}
 static NSArray *rbm_effectState(id effect) {
     NSString *identifier = str(msg0(effect, "effectID"));
-    id parameters = [msg0(msg0(effect, "channelFolder"), "channelState") copy];
+    id parameters = rbm_parameterState([msg0(msg0(effect, "channelFolder"), "channelState") copy]);
     const char *enabled = [effect respondsToSelector:SEL_("enabled")] ? "enabled" : "isEnabled";
     if (!identifier.length || !parameters || ![effect respondsToSelector:SEL_(enabled)]) return nil;
     return @[[identifier copy], @(bool0(effect, enabled)), parameters];
