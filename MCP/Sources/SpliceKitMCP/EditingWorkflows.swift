@@ -23,12 +23,15 @@ struct EditingWorkflows {
             let result = try await bridge.guardedCall(BridgeRequest("inspector.set", params),
                                                        requiring: ["volumeAtPlayhead", "volumeKeyframeVerified",
                                                                    "volumeCurveVerified"])
+            let requested = a["value"].number
+            let actual = result["value"].number
             guard result["status"] == "ok", result["property"] == "volume",
                   !result["warning"].truthy, result["atPlayhead"] == true,
                   result["volumeCurveVerified"] == true, !result.rejectsEdit,
                   result["keyframeVerified"] == true, result["clipHandle"].stringValue?.isEmpty == false,
                   !a["clip_handle"].truthy || result["clipHandle"] == a["clip_handle"],
-                  numeric(result["value"]), abs(result["value"].number - a["value"].number) <= 0.000001,
+                  numeric(result["value"]), actual == requested ||
+                    (actual > 0 && requested > 0 && abs(actual - requested) <= min(1, requested) * 1e-6),
                   numeric(result["playheadTime"]["seconds"]), numeric(result["localTime"]["seconds"]) else {
                 throw ToolFailure("Timed gain write unconfirmed. Verify the edit before retrying.")
             }

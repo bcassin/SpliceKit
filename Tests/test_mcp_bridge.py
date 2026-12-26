@@ -56,6 +56,39 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(self.bridge.sock)
         self.assertEqual(self.bridge._buf, b"")
 
+    def test_only_lost_import_replies_are_uncertain_without_replay(self):
+        ready = {"capabilities": dict.fromkeys(self.server._BOUND_IMPORT_FLAGS, True)}
+        capture = {"status": "ok", "destinationToken": "Event-A"}
+        docs = [{"xml": "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"}] * 2
+        for phase in ("probe", "send", "receive", "timeout"):
+            sock = Mock()
+            bridge = self.server.BridgeConnection()
+            bridge.sock = sock
+            replies = [ready, capture] if phase == "probe" else [ready, capture, ready]
+            sock.recv.side_effect = [
+                json.dumps({"id": i, "result": reply}).encode() + b"\n"
+                for i, reply in enumerate(replies, 1)
+            ] + [TimeoutError() if phase == "timeout" else b""]
+            if phase == "send":
+                sock.sendall.side_effect = [None, None, None, BrokenPipeError()]
+            with self.subTest(phase=phase), patch.object(self.server, "bridge", bridge), \
+                    patch.object(self.server.otio_adapter, "convert", return_value=docs):
+                result = self.server.import_otio(path="collection.aaf")
+                self.assertIsInstance(result, self.server.FailedResult)
+                report = json.loads(result)
+                detail = report["details"][0]
+                self.assertEqual((report["status"], report["failedIndex"], report["skippedIndices"]), ("error", 0, [1]))
+                uncertain = phase in ("receive", "timeout")
+                self.assertIs(report.get("uncertain", False), uncertain)
+                self.assertIs(detail.get("uncertain", False), uncertain)
+                if uncertain:
+                    self.assertEqual(report["error"], detail["error"])
+                    self.assertIn("Inspect the project in Final Cut Pro before retrying", detail["error"])
+                methods = [json.loads(c.args[0])["method"] for c in sock.sendall.call_args_list]
+                expected = ["system.version", "fcpxml.captureImportDestination", "system.version"]
+                self.assertEqual(methods, expected if phase == "probe" else expected + ["fcpxml.import"])
+                sock.close.assert_called_once()
+
     def test_timed_gain_requires_explicit_support_and_confirmation(self):
         gain = 10 ** (-6 / 20)
         ready = {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True, "volumeCurveVerified": True}}
@@ -65,6 +98,17 @@ class BridgeTests(unittest.TestCase):
         with patch.object(self.bridge, "call", side_effect=[ready, result]) as call:
             self.assertEqual(json.loads(self.server.set_inspector_property("volume", gain, True, "obj_1")), result)
             call.assert_called_with("inspector.set", property="volume", value=gain, atPlayhead=True, clipHandle="obj_1")
+        for requested, actual, matches in ((0, 5e-7, False), (5e-7, 0, False), (1e-6, 1.1e-6, False),
+                                           (0, 0, True), (1e-6, 1.0000005e-6, True), (2, 2.0000015, False)):
+            receipt = dict(result, value=actual)
+            with self.subTest(requested=requested, actual=actual), \
+                    patch.object(self.bridge, "call", side_effect=[ready, receipt]) as call:
+                output = self.server.set_inspector_property("volume", requested, True)
+                if matches:
+                    self.assertEqual(json.loads(output), receipt)
+                else:
+                    self.assertIn("timed gain write unconfirmed", output)
+                self.assertEqual(call.call_count, 2)
         for replies in ([{}], [{"capabilities": {"volumeAtPlayhead": 1, "volumeKeyframeVerified": True}}],
                         [{"capabilities": {"volumeAtPlayhead": True}}],
                         [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": 1}}],

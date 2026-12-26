@@ -628,6 +628,45 @@ static void checkNativeOTIO(void) {
     checkXMLTime(underTitle, @"duration", 1, 2);
     puts("PASS title anchors retain connected audio and subframe positions");
 
+    NSMutableDictionary *scalar = [title mutableCopy], *array = [title mutableCopy], *segments = [title mutableCopy];
+    scalar[@"media_reference"] = @{@"OTIO_SCHEMA":@"GeneratorReference.1", @"parameters":@{
+        @"param_xml":@"<param name='Position' value='ts1'/>",
+        @"text_xml":@"<text><text-style ref='ts1'>Hello &amp; ts1 </text-style></text>",
+        @"text_style_def_xml":@"<text-style-def id='ts1'><text-style font='Courier'/></text-style-def>"}};
+    array[@"media_reference"] = @{@"OTIO_SCHEMA":@"GeneratorReference.1", @"parameters":@{
+        @"text_xml":@[@"<text><text-style ref='ts1'>Second</text-style><text-style ref='other'>!</text-style></text>"],
+        @"text_style_def_xml":@[@"<text-style-def id='other'><text-style font='Arial'/></text-style-def>",
+                                @"<text-style-def id='ts1'><text-style font='Menlo'/></text-style-def>"]}};
+    segments[@"media_reference"] = @{@"OTIO_SCHEMA":@"GeneratorReference.1", @"generator_kind":@"Title",
+        @"metadata":@{@"fcpx":@{@"text_segments":@[@{@"text":@"Third", @"ref":@"ts1"}],
+                               @"text_style_defs":@[@{@"id":@"ts1", @"attrs":@{@"font":@"Georgia"}}]}}};
+    sequence = convertedSequence(@[testTrack(@"Video", @[title, scalar, segments]), testTrack(@"Video", @[array])]);
+    CHECK([[onlyElement(sequence, @"spine/title[2]/param") attributeForName:@"value"].stringValue isEqual:@"ts1"]);
+    NSDictionary *fonts = @{@"Hello & ts1 ":@"Courier", @"Second":@"Menlo", @"!":@"Arial",
+                            @"Third":@"Georgia", @"Title & Intro":@"Helvetica"};
+    NSArray *runs = [sequence nodesForXPath:@".//title/text/text-style" error:nil];
+    CHECK(runs.count == fonts.count);
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSXMLElement *run in runs) {
+        NSString *key = [run attributeForName:@"ref"].stringValue;
+        CHECK(key.length && ![seen containsObject:key]);
+        [seen addObject:key];
+        NSString *query = [NSString stringWithFormat:@"text-style-def[@id='%@']/text-style", key];
+        NSXMLElement *style = onlyElement(run.parent.parent, query);
+        CHECK([[style attributeForName:@"font"].stringValue isEqual:fonts[run.stringValue]]);
+    }
+    CHECK(seen.count == [sequence nodesForXPath:@".//text-style-def" error:nil].count);
+    NSMutableDictionary *bad = [scalar mutableCopy];
+    NSString *definition = @"<text-style-def id='own'><text-style font='Arial'/></text-style-def>";
+    for (id defs in @[definition, @[definition, definition]]) {
+        NSString *text = [defs isKindOfClass:NSArray.class] ? @"<text><text-style ref='own'>Duplicate</text-style></text>"
+                                                            : @"<text><text-style ref='ts1'>Dangling</text-style></text>";
+        bad[@"media_reference"] = @{@"OTIO_SCHEMA":@"GeneratorReference.1", @"parameters":@{
+            @"text_xml":text, @"text_style_def_xml":defs}};
+        expectConversionError(@[testTrack(@"Video", @[scalar, bad])]);
+    }
+    puts("PASS OTIO title scalar fragments and repeated style IDs retain local fonts across primary and connected titles");
+
     // Reference edit: three 10s clips and two one-second dissolves centered
     // on cuts at 10s and 20s. In/out halves deliberately use different rates.
     NSDictionary *transition = @{@"OTIO_SCHEMA": @"Transition.1", @"transition_type": @"SMPTE_Dissolve",

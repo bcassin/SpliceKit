@@ -280,15 +280,7 @@ static BOOL SpliceKitPlugins_loadLua(NSDictionary *manifest, NSString *pluginDir
         SpliceKitLua_execute(addPath);
     }
 
-    // Set _PLUGIN_ID before executing the init script
-    NSString *setPluginId = [NSString stringWithFormat:@"_PLUGIN_ID = '%@'", pluginId];
-    SpliceKitLua_execute(setPluginId);
-
-    // Execute the init script
-    NSDictionary *result = SpliceKitLua_executeFile(fullPath);
-
-    // Clear _PLUGIN_ID after loading
-    SpliceKitLua_execute(@"_PLUGIN_ID = nil");
+    NSDictionary *result = SpliceKitLua_executePluginFile(fullPath, pluginId);
 
     if (result[@"error"]) {
         SpliceKit_log(@"[Plugin] Error loading Lua plugin %@: %@", pluginId, result[@"error"]);

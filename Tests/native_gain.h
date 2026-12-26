@@ -601,6 +601,24 @@ static void checkConstantInspectorOwnership(void) {
 
 static void checkInspectorOperationGuard(void) {
     checkConstantInspectorOwnership();
+    for (NSString *change in @[@"stack", @"channel", @"selection"]) {
+        GainRecoveryClip *clip = gainRecoveryClip(), *replacement = gainRecoveryClip();
+        GainTimeline *host = gainProject(@[clip, replacement]);
+        host.selectedItems = @[clip];
+        NSDictionary *before = clip.channelState;
+        __weak GainRecoveryClip *target = clip;
+        __weak GainTimeline *editor = host;
+        clip.nextEnd = ^{
+            if ([change isEqual:@"stack"]) target.audio = replacement;
+            if ([change isEqual:@"channel"]) target.replacementLevel = replacement;
+            if ([change isEqual:@"selection"]) editor.selectedItems = @[replacement];
+        };
+        NSDictionary *response = SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@0.5, @"atPlayhead":@YES});
+        CHECK(response[@"error"] && !response[@"keyframeVerified"] && !response[@"volumeCurveVerified"]);
+        CHECK(clip.timedWrites == 1 && [before isEqual:clip.channelState] && !clip.operationDepth);
+        CHECK(!replacement.setterCalls && !replacement.removals && !replacement.configurations);
+    }
+    puts("PASS timed volume restores the original curve when operationEnd replaces the stack, channel or selection");
     GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);
     GainTimeline *project = gainProject(@[source, other]);
     project.selectedItems = @[source];

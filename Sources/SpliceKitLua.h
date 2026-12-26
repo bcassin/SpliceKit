@@ -17,7 +17,8 @@
 void SpliceKitLua_initialize(void);
 
 // Destroy and recreate the VM. All Lua state (variables, modules) is lost.
-void SpliceKitLua_reset(void);
+// Returns NO for a nested call or if the VM could not be recreated.
+BOOL SpliceKitLua_reset(void);
 
 // Execute a Lua code string. Returns dict with:
 //   "output"  — captured print() output (may be empty)
@@ -28,6 +29,9 @@ NSDictionary *SpliceKitLua_execute(NSString *code);
 // Execute a Lua file. Same return format as SpliceKitLua_execute.
 // Path can be absolute or relative to ~/Library/Application Support/SpliceKit/lua/.
 NSDictionary *SpliceKitLua_executeFile(NSString *path);
+
+// Scope _PLUGIN_ID to the init script, including on load or runtime failure.
+NSDictionary *SpliceKitLua_executePluginFile(NSString *path, NSString *pluginID);
 
 // Whether the VM has been initialized.
 BOOL SpliceKitLua_isInitialized(void);

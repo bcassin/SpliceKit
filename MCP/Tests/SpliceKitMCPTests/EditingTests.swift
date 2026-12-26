@@ -76,6 +76,21 @@ private func recordedRequests(replies: [Value], inspectWire: ((Data) throws -> V
     }
     #expect(requests.map { $0["method"].text } == ["system.version", "inspector.set"])
     #expect(requests.last?["params"] == ["property": "volume", "value": 0.5, "atPlayhead": true, "clipHandle": "obj_1"])
+    for (requested, actual, matches) in [(0.0, 5e-7, false), (5e-7, 0.0, false), (1e-6, 1.1e-6, false),
+                                         (0.0, 0.0, true), (1e-6, 1.0000005e-6, true), (2.0, 2.0000015, false)] {
+        let input = try arguments(name, ["property": "volume", "value": .double(requested), "at_playhead": true])
+        var receipt = confirmed.fields
+        receipt["value"] = .double(actual)
+        let writes = try await recordedRequests(replies: [ready, reply(2, .object(receipt))]) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            if matches {
+                _ = try await flow.call(name, input)
+            } else {
+                await #expect(throws: ToolFailure.self) { try await flow.call(name, input) }
+            }
+        }
+        #expect(writes.map { $0["method"].text } == ["system.version", "inspector.set"])
+    }
     var unverified = confirmed.fields
     unverified.removeValue(forKey: "keyframeVerified")
     var missingCurve = confirmed.fields
@@ -804,7 +819,12 @@ private func guardedResult(_ repeats: [Int]) -> Value {
 
 @Test func lostReplyDoesNotReplayAnEditingRequest() async throws {
     let requests = try await recordedRequests(replies: []) { bridge in
-        await #expect(throws: ToolFailure.self) { try await bridge.call(BridgeRequest("timeline.action", ["action": "blade"])) }
+        do {
+            _ = try await bridge.call(BridgeRequest("timeline.action", ["action": "blade"]))
+            Issue.record("A missing reply confirmed an edit")
+        } catch ToolFailure.lostReply(let method, _) {
+            #expect(method == "timeline.action")
+        }
     }
     #expect(requests.count == 1)
 }
@@ -830,6 +850,40 @@ private let capturedEvent: Value = ["status": "ok", "destinationToken": "Event-A
 private let importedProject: Value = ["status": "imported", "importOK": true, "importKind": "project", "verifiedProjectCount": 1,
                                       "destinationToken": "Event-A"]
 private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"
+
+@Test func onlyLostImportRepliesAreUncertainAndNeverReplayed() async throws {
+    let docs: Value = [["xml": projectXML], ["xml": projectXML]]
+    func checkFailure(_ bridge: Bridge, uncertain: Bool) async throws {
+        do {
+            _ = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf", destinationToken: "Event-A")
+            Issue.record("Unexpected confirmation of a disconnected import")
+        } catch let error as ToolFailure {
+            let report = try Value.string(error.message).decodedJSON()
+            let detail = try #require(report["details"].list.first)
+            #expect(report["status"] == "error" && report["failedIndex"] == 0)
+            #expect(report["timelines_imported"] == 0 && report["skippedIndices"] == [1])
+            #expect((report["uncertain"] == true) == uncertain)
+            #expect((detail["uncertain"] == true) == uncertain)
+            if uncertain {
+                #expect(report["error"] == detail["error"])
+                #expect(detail["error"].text.contains("Inspect the project in Final Cut Pro before retrying"))
+            }
+        }
+    }
+
+    // Close before the first send. The fixture socket bypasses Bridge.connect.
+    var pair = [Int32](repeating: -1, count: 2)
+    try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    var yes: Int32 = 1
+    try #require(setsockopt(pair[0], SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size)) == 0)
+    Darwin.close(pair[1])
+    try await checkFailure(Bridge(connectedSocket: pair[0]), uncertain: false)
+    // A lost version reply is also before the import, even though a probe was sent.
+    let probe = try await recordedRequests(replies: []) { try await checkFailure($0, uncertain: false) }
+    #expect(probe.map { $0["method"].text } == ["system.version"])
+    let sent = try await recordedRequests(replies: [reply(1, importReady)]) { try await checkFailure($0, uncertain: true) }
+    #expect(sent.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+}
 
 @Test func internalProjectImportsProbeCapabilitiesAndValidateReceipts() async throws {
     let name = "import_fcpxml"

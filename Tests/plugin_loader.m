@@ -28,7 +28,7 @@ IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl) { return NULL;
 BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector) { return NO; }
 NSDictionary *SpliceKit_handleRequest(NSDictionary *request) { return @{}; }
 NSDictionary *SpliceKitLua_execute(NSString *code) { return @{}; }
-NSDictionary *SpliceKitLua_executeFile(NSString *path) { return @{}; }
+NSDictionary *SpliceKitLua_executePluginFile(NSString *path, NSString *pluginID) { return @{}; }
 
 static NSString *fixture(NSString *folder, NSDictionary *fields) {
     NSString *dir = [[support stringByAppendingPathComponent:@"SpliceKit/plugins"] stringByAppendingPathComponent:folder];

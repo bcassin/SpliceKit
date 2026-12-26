@@ -812,6 +812,53 @@ static void checkMenuDispatch(void) {
     puts("PASS menu validation, dry run and actual dispatch result");
 }
 
+static NSArray *clientReplies(NSString *input, BOOL finishWriting) {
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    CHECK(SpliceKit_rawWriteAll(fds[0], [input dataUsingEncoding:NSUTF8StringEncoding]));
+    if (finishWriting) CHECK(shutdown(fds[0], SHUT_WR) == 0);
+    int server = fds[1];
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        SpliceKit_handleClient(server);
+    });
+    // An invalid opening must close even when the peer is still writing.
+    CHECK(!dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+    FILE *stream = fdopen(fds[0], "r");
+    CHECK(stream);
+    NSMutableArray *replies = [NSMutableArray array];
+    NSDictionary *reply = nil, *error = nil;
+    while ((reply = SpliceKit_readRequest(stream, &error))) [replies addObject:reply];
+    CHECK(!error && feof(stream));
+    fclose(stream);
+    return replies;
+}
+
+static void checkClientOpening(void) {
+    sClientQueue = dispatch_queue_create("test.client", DISPATCH_QUEUE_SERIAL);
+    sConnectedClients = [NSMutableArray array];
+    sClientWriteQueues = [NSMutableDictionary dictionary];
+    __block NSUInteger calls = 0;
+    SpliceKit_registerPluginMethod(@"test.count", ^NSDictionary *(NSDictionary *params) {
+        return @{@"count": @(++calls)};
+    }, nil);
+    NSString *line = @"{\"method\":\"test.count\",\"id\":1}\n";
+    NSString *post = [NSString stringWithFormat:
+        @"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: %lu\r\n\r\n%@", (unsigned long)line.length, line];
+    NSArray *replies = clientReplies(post, NO);
+    CHECK(!calls && replies.count == 1 && [replies[0][@"error"][@"code"] isEqual:@(-32700)]);
+    CHECK(clientReplies([@"{}\n" stringByAppendingString:line], NO).count == 1 && !calls);
+    replies = clientReplies([NSString stringWithFormat:@"%@bad\n%@", line, line], YES);
+    CHECK(calls == 2 && replies.count == 3 && [replies[0][@"result"][@"count"] isEqual:@1] &&
+          [replies[1][@"error"][@"code"] isEqual:@(-32700)] && [replies[2][@"result"][@"count"] isEqual:@2]);
+    SpliceKit_unregisterPluginMethod(@"test.count");
+    CHECK(!sConnectedClients.count && !sClientWriteQueues.count);
+    sClientQueue = nil;
+    sConnectedClients = nil;
+    sClientWriteQueues = nil;
+    puts("PASS client rejects an HTTP opening before dispatch and recovers after valid RPC");
+}
+
 static void checkFraming(void) {
     NSString *xml = [@"<fcpxml>" stringByPaddingToLength:100000 withString:@"é" startingAtIndex:0];
     NSMutableData *lines = [[NSJSONSerialization dataWithJSONObject:
@@ -1044,6 +1091,7 @@ int main(void) {
         checkFraming();
         checkTimedEdits();
         checkGuardedActions();
+        checkClientOpening();
         checkAgentActions();
         checkTranscriptPauses();
         checkOriginalMedia();

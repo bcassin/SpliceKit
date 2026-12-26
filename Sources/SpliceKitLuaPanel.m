@@ -69,7 +69,9 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
 @property (nonatomic, strong) NSMutableArray<NSString *> *history;
 @property (nonatomic) NSInteger historyIndex;
 @property (nonatomic, copy) NSString *pendingInput;  // saved when browsing history
-@property (nonatomic, strong) NSMutableString *multilineBuffer;
+@property (nonatomic, copy) NSString *multilineBuffer;
+@property (nonatomic, strong) dispatch_queue_t submissionQueue;
+@property (nonatomic) BOOL checkingInput;
 @property (nonatomic) NSUInteger outputLineCount;
 @end
 
@@ -88,7 +90,7 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
     self.history = [[[NSUserDefaults standardUserDefaults] arrayForKey:kHistoryKey] mutableCopy]
                     ?: [NSMutableArray array];
     self.historyIndex = -1;
-    self.multilineBuffer = nil;
+    self.submissionQueue = dispatch_queue_create("com.splicekit.lua.panel", DISPATCH_QUEUE_SERIAL);
     self.outputLineCount = 0;
     return self;
 }
@@ -363,43 +365,40 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
 
 - (void)inputSubmitted:(id)sender {
     (void)sender;
+    if (self.checkingInput) return;
     NSString *input = [self.inputField.stringValue copy];
     if (input.length == 0) return;
 
     self.inputField.stringValue = @"";
-
-    // Check for multiline continuation
-    if (self.multilineBuffer) {
-        [self.multilineBuffer appendFormat:@"\n%@", input];
-        if ([self isComplete:self.multilineBuffer]) {
-            NSString *code = [self.multilineBuffer copy];
-            self.multilineBuffer = nil;
-            [self appendOutput:[NSString stringWithFormat:@"... %@\n", input]
-                         color:[NSColor colorWithRed:0.4 green:0.7 blue:1.0 alpha:1.0]];
-            [self executeCode:code];
-        } else {
-            [self appendOutput:[NSString stringWithFormat:@"... %@\n", input]
-                         color:[NSColor colorWithRed:0.4 green:0.7 blue:1.0 alpha:1.0]];
-            self.inputField.placeholderString = @"... (continue or press Escape to cancel)";
-        }
-        return;
-    }
-
-    // Show input in output
-    [self appendOutput:[NSString stringWithFormat:@"> %@\n", input]
+    NSString *prefix = self.multilineBuffer ? @"..." : @">";
+    NSString *code = self.multilineBuffer ? [self.multilineBuffer stringByAppendingFormat:@"\n%@", input] : input;
+    [self appendOutput:[NSString stringWithFormat:@"%@ %@\n", prefix, input]
                  color:[NSColor colorWithRed:0.4 green:0.7 blue:1.0 alpha:1.0]];
 
-    // Check if this starts an incomplete construct
-    if (![self isComplete:input]) {
-        self.multilineBuffer = [input mutableCopy];
-        self.inputField.placeholderString = @"... (continue or press Escape to cancel)";
-        return;
-    }
-
-    [self executeCode:input];
+    // Check and run in the same submission so a later reset cannot overtake it.
+    self.checkingInput = YES;
+    dispatch_async(self.submissionQueue, ^{
+        BOOL complete = [self isComplete:code];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.checkingInput = NO;
+            if (complete) {
+                self.multilineBuffer = nil;
+                [self recordSubmission:code];
+            } else {
+                self.multilineBuffer = code;
+                self.inputField.placeholderString = @"... (continue or press Escape to cancel)";
+            }
+        });
+        if (complete) {
+            NSDictionary *result = SpliceKitLua_execute(code);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self appendExecutionResult:result sourceLabel:@"code"];
+            });
+        }
+    });
 }
 
-- (void)executeCode:(NSString *)code {
+- (void)recordSubmission:(NSString *)code {
     // Add to history
     if (code.length > 0) {
         [self.history removeObject:code];
@@ -412,28 +411,17 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
     self.historyIndex = -1;
     self.pendingInput = nil;
     self.inputField.placeholderString = @"sk.blade()  -- press Enter to execute";
-
-    // Execute on background
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *result = SpliceKitLua_execute(code);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self appendExecutionResult:result sourceLabel:@"code"];
-        });
-    });
 }
 
 // Check if Lua code is a complete chunk (no unclosed blocks)
 - (BOOL)isComplete:(NSString *)code {
-    if (!SpliceKitLua_isInitialized()) return YES;
     // Try to compile: if it fails with <eof> in the error, it's incomplete
     NSDictionary *result = SpliceKitLua_execute(
         [NSString stringWithFormat:@"return load(%@)", [self luaQuote:code]]);
     // If load() returned nil + error containing <eof>, it's incomplete
-    NSString *output = result[@"output"];
-    NSString *error = result[@"error"];
-    if (error && [error containsString:@"<eof>"]) return NO;
-    if (output && [output containsString:@"<eof>"]) return NO;
-    return YES;
+    return ![result[@"result"] containsString:@"<eof>"] &&
+           ![result[@"error"] containsString:@"<eof>"] &&
+           ![result[@"output"] containsString:@"<eof>"];
 }
 
 - (NSString *)luaQuote:(NSString *)s {
@@ -515,7 +503,7 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
             NSString *path = panel.URL.path;
             [self appendOutput:[NSString stringWithFormat:@"> dofile(%@)\n", [path lastPathComponent]]
                          color:[NSColor colorWithRed:0.4 green:0.7 blue:1.0 alpha:1.0]];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_async(self.submissionQueue, ^{
                 NSDictionary *fileResult = SpliceKitLua_executeFile(path);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self appendExecutionResult:fileResult sourceLabel:[path lastPathComponent]];
@@ -527,9 +515,13 @@ static NSFont *SpliceKitLuaPanel_monoFont(CGFloat size) {
 
 - (void)resetClicked:(id)sender {
     (void)sender;
-    SpliceKitLua_reset();
-    [self appendOutput:@"--- VM reset ---\n"
-                 color:[NSColor colorWithRed:1.0 green:0.8 blue:0.3 alpha:1.0]];
+    dispatch_async(self.submissionQueue, ^{
+        BOOL success = SpliceKitLua_reset();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self appendOutput:success ? @"--- VM reset ---\n" : @"--- VM reset failed ---\n"
+                         color:[NSColor colorWithRed:1.0 green:0.8 blue:0.3 alpha:1.0]];
+        });
+    });
 }
 
 - (void)clearClicked:(id)sender {

@@ -713,8 +713,12 @@ struct TimelineExchange {
                 } catch {
                     failed = index
                     if error is CancellationError { summary["cancelled"] = true }
-                    summary["status"] = "error"
-                    summary["error"] = .string(error.localizedDescription)
+                    if let failure = (error as? ToolFailure)?.importFailure {
+                        summary.merge(failure) { _, new in new }
+                    } else {
+                        summary["status"] = "error"
+                        summary["error"] = .string(error.localizedDescription)
+                    }
                 }
             }
             entries.append(.object(summary))
@@ -724,6 +728,10 @@ struct TimelineExchange {
                                        "timelines_total": .int(entries.count), "details": .array(entries)]
         if let failed {
             report["status"] = failed == 0 ? "error" : "partial"
+            if entries[failed]["uncertain"] == true {
+                report["uncertain"] = true
+                report["error"] = entries[failed]["error"]
+            }
             report["failedIndex"] = .int(failed)
             report["skippedIndices"] = .array(((failed + 1)..<entries.count).map(Value.int))
             throw ToolFailure(try Value.object(report).json())

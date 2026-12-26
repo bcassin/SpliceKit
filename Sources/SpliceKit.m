@@ -952,11 +952,16 @@ static NSString *otio_extractPremiereText(NSDictionary *clip) {
     return nil;
 }
 
+static NSArray *otio_titleFragments(id value) {
+    if ([value isKindOfClass:NSString.class] && [value length]) return @[value];
+    return otio_array(value);
+}
+
 /// Build a <title> FCPXML element string from an OTIO GeneratorReference clip.
 /// titleEffectRef is the resource ID for the Basic Title effect (e.g. "r4").
 static NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
                                         NSString *offsetStr, NSString *durationStr,
-                                        int *tsCounter, NSString *titleEffectRef, NSInteger lane) {
+                                        int *tsCounter, NSString *titleEffectRef, NSInteger lane, NSString **error) {
     NSDictionary *genMeta = otio_fcpxMeta(ref);
     NSDictionary *params = otio_generatorParams(ref);
     NSString *clipName = otio_esc(child[@"name"] ?: @"Title");
@@ -973,13 +978,11 @@ static NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
     NSMutableString *xml = [NSMutableString string];
 
     // Build text-style-def and text body
-    NSArray *paramXml = [params[@"param_xml"] isKindOfClass:[NSArray class]] ? params[@"param_xml"] : nil;
-    NSArray *rawTextXml = [params[@"text_xml"] isKindOfClass:[NSArray class]] ? params[@"text_xml"] : nil;
-    NSArray *rawStyleDefs = [params[@"text_style_def_xml"] isKindOfClass:[NSArray class]] ? params[@"text_style_def_xml"] : nil;
-    NSArray *textSegments = genMeta[@"text_segments"];
-    NSArray *styleDefs = genMeta[@"text_style_defs"];
-
-    NSString *tsId = [NSString stringWithFormat:@"ts%d", (*tsCounter)++];
+    NSArray *paramXml = otio_titleFragments(params[@"param_xml"]);
+    NSArray *rawTextXml = otio_titleFragments(params[@"text_xml"]);
+    NSArray *rawStyleDefs = otio_titleFragments(params[@"text_style_def_xml"]);
+    NSArray *textSegments = otio_array(genMeta[@"text_segments"]);
+    NSArray *styleDefs = otio_array(genMeta[@"text_style_defs"]);
 
     // References in an input document cannot name resources in this one.
     NSString *effectRef = titleEffectRef;
@@ -993,57 +996,84 @@ static NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
     if (role) [xml appendFormat:@" role=\"%@\"", otio_esc(role)];
     [xml appendString:@">\n"];
 
+    // Keep the text and its definitions together while remapping their local IDs.
+    NSMutableString *body = [NSMutableString stringWithString:@"<title>"];
     // Motion/title parameters must precede text blocks.
-    if (paramXml && paramXml.count > 0) {
+    if (paramXml.count) {
         for (NSString *raw in paramXml) {
             if (![raw isKindOfClass:[NSString class]] || raw.length == 0) continue;
-            [xml appendFormat:@"                            %@\n", raw];
+            [body appendFormat:@"                            %@\n", raw];
         }
     }
 
     // Text content
-    if (rawTextXml && rawTextXml.count > 0) {
+    if (rawTextXml.count) {
         for (NSString *raw in rawTextXml) {
             if (![raw isKindOfClass:[NSString class]] || raw.length == 0) continue;
-            [xml appendFormat:@"                            %@\n", raw];
+            [body appendFormat:@"                            %@\n", raw];
         }
-    } else if (textSegments && [textSegments isKindOfClass:[NSArray class]] && textSegments.count > 0) {
-        [xml appendString:@"                            <text>"];
+    } else if (textSegments.count) {
+        [body appendString:@"                            <text>"];
         for (NSDictionary *seg in textSegments) {
             NSString *segRef = seg[@"ref"] ?: @"";
             NSString *segText = seg[@"text"] ?: @"";
-            [xml appendFormat:@"<text-style ref=\"%@\">%@</text-style>",
+            [body appendFormat:@"<text-style ref=\"%@\">%@</text-style>",
                 otio_esc(segRef), otio_esc(segText)];
         }
-        [xml appendString:@"</text>\n"];
+        [body appendString:@"</text>\n"];
     } else {
-        [xml appendFormat:@"                            <text><text-style ref=\"%@\">%@</text-style></text>\n",
-            tsId, otio_esc(text)];
+        [body appendFormat:@"                            <text><text-style ref=\"\">%@</text-style></text>\n",
+            otio_esc(text)];
     }
 
     // Text style definitions
-    if (rawStyleDefs && rawStyleDefs.count > 0) {
+    if (rawStyleDefs.count) {
         for (NSString *raw in rawStyleDefs) {
             if (![raw isKindOfClass:[NSString class]] || raw.length == 0) continue;
-            [xml appendFormat:@"                            %@\n", raw];
+            [body appendFormat:@"                            %@\n", raw];
         }
-    } else if (styleDefs && [styleDefs isKindOfClass:[NSArray class]] && styleDefs.count > 0) {
+    } else if (styleDefs.count) {
         for (NSDictionary *sd in styleDefs) {
-            NSString *sdId = sd[@"id"] ?: tsId;
+            NSString *sdId = sd[@"id"] ?: @"";
             NSDictionary *attrs = sd[@"attrs"] ?: @{};
             NSMutableString *attrStr = [NSMutableString string];
             for (NSString *key in attrs) {
                 [attrStr appendFormat:@" %@=\"%@\"", key, otio_esc(attrs[key])];
             }
-            [xml appendFormat:@"                            <text-style-def id=\"%@\">"
+            [body appendFormat:@"                            <text-style-def id=\"%@\">"
                 @"<text-style%@/></text-style-def>\n", otio_esc(sdId), attrStr];
         }
     } else {
         // Default style — matches FCP's own Basic Title output
-        [xml appendFormat:@"                            <text-style-def id=\"%@\">"
+        [body appendString:@"                            <text-style-def id=\"default\">"
             @"<text-style font=\"Helvetica\" fontSize=\"63\" fontFace=\"Regular\" fontColor=\"1 1 1 1\" alignment=\"center\"/>"
-            @"</text-style-def>\n", tsId];
+            @"</text-style-def>\n"];
     }
+
+    // FCPXML style IDs are document-wide. Resolve references only against
+    // this title, before connected titles are appended to the primary title.
+    [body appendString:@"</title>"];
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:body
+        options:NSXMLNodeLoadExternalEntitiesNever | NSXMLNodePreserveWhitespace error:nil];
+    NSMutableDictionary *ids = [NSMutableDictionary dictionary];
+    NSString *firstID = nil;
+    for (NSXMLElement *definition in [doc.rootElement elementsForName:@"text-style-def"]) {
+        NSXMLNode *identifier = [definition attributeForName:@"id"];
+        NSString *oldID = identifier.stringValue;
+        if (!oldID || ids[oldID]) return otio_reject(error, @"Missing or duplicate OTIO title style ID");
+        NSString *newID = [NSString stringWithFormat:@"ts%d", (*tsCounter)++];
+        ids[oldID] = newID;
+        identifier.stringValue = newID;
+        if (!firstID) firstID = newID;
+    }
+    if (!firstID) return otio_reject(error, @"Invalid OTIO title or missing style definition");
+    for (NSXMLNode *reference in [doc nodesForXPath:@"//text-style/@ref" error:nil]) {
+        NSString *key = reference.stringValue;
+        NSString *mapped = key.length && (rawStyleDefs.count || styleDefs.count) ? ids[key] : firstID;
+        if (!mapped) return otio_reject(error, @"Unresolved OTIO title style reference");
+        reference.stringValue = mapped;
+    }
+    for (NSXMLNode *node in doc.rootElement.children) [xml appendString:node.XMLString];
 
     // Restore adjust-transform if present
     NSDictionary *adjTransform = genMeta[@"adjust_transform"];
@@ -1487,7 +1517,8 @@ static NSString *otio_convert(NSString *otioPath, NSString **error, NSDictionary
             NSDictionary *ref = otio_mediaRef(child);
             if (otio_isTitleGenerator(ref)) {
                 NSString *title = otio_buildTitleElement(child, ref, offsetStr, durationStr,
-                                                         &tsCounter, basicTitleEffectId, 0);
+                                                         &tsCounter, basicTitleEffectId, 0, error);
+                if (!title) return nil;
                 item[@"type"] = @"title";
                 item[@"openTag"] = title;
             } else {
@@ -1650,8 +1681,10 @@ static NSString *otio_convert(NSString *otioPath, NSString **error, NSDictionary
             NSMutableString *cx = anchor[@"childXml"];
             NSDictionary *ref = otio_mediaRef(child);
             if (otio_isTitleGenerator(ref)) {
-                [cx appendFormat:@"\n                        %@", otio_buildTitleElement(child, ref, offset,
-                    duration, &tsCounter, basicTitleEffectId, lane)];
+                NSString *title = otio_buildTitleElement(child, ref, offset, duration,
+                                                         &tsCounter, basicTitleEffectId, lane, error);
+                if (!title) return nil;
+                [cx appendFormat:@"\n                        %@", title];
                 continue;
             }
             NSString *url = ref[@"target_url"];

@@ -781,6 +781,7 @@ class BridgeConnection:
         self._id += 1
         expected_id = self._id
         req = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": expected_id})
+        sent = False
         try:
             # Protocol: newline-delimited JSON, one request/response per line.
             # The server may also emit unsolicited `method:"event"` frames
@@ -788,12 +789,12 @@ class BridgeConnection:
             # consumed as the response. Loop until we see a frame with a
             # matching `id`; drop anything else.
             self.sock.sendall(req.encode() + b"\n")
+            sent = True
             while True:
                 while b"\n" not in self._buf:
                     chunk = self.sock.recv(16777216)  # 16MB — FCPXML responses can be large
                     if not chunk:
-                        self.close()
-                        return {"error": "Connection closed by SpliceKit"}
+                        raise ConnectionError("Connection closed by SpliceKit")
                     self._buf += chunk
                 line, self._buf = self._buf.split(b"\n", 1)
                 if not line.strip():
@@ -839,7 +840,10 @@ class BridgeConnection:
         except Exception as e:
             # Never retry here. An edit may already have taken effect.
             self.close()
-            return {"error": f"Bridge communication error: {e}"}
+            failure = {"error": f"Bridge communication error: {e}"}
+            if sent and method == "fcpxml.import":
+                failure["uncertain"] = True
+            return failure
 
 
 bridge = BridgeConnection()  # singleton -- shared by all tool functions below
@@ -1649,6 +1653,10 @@ _BOUND_IMPORT_FLAGS = ("fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerif
                        "fcpxmlImportDestinationVerified", "fcpxmlImportDestinationCapture")
 
 
+class UncertainImport(BridgeError):
+    """The bridge may have imported the project before the reply was lost."""
+
+
 def _insert_xml(xml, internal=True, *, require_project=None, allow_file_fallback=None,
                 collection=False, expected_token=None):
     if type(internal) is not bool or (allow_file_fallback is not None and type(allow_file_fallback) is not bool):
@@ -1688,6 +1696,8 @@ def _insert_xml(xml, internal=True, *, require_project=None, allow_file_fallback
             r = bridge.call("fcpxml.import", **params)
     else:
         r = bridge.call("fcpxml.import", **params)
+    if isinstance(r, dict) and r.get("uncertain") is True:
+        raise UncertainImport(f"Inspect the project in Final Cut Pro before retrying. {_fmt(r)}")
     if (_unconfirmed(r) or r.get("importOK") is not True or r.get("importKind") != kind
             or (r.get("status") == "imported" and "imported" in r and r["imported"] is not True)
             or any(key in r and r[key] is not True for key in ("accepted", "parseOK"))
@@ -3853,7 +3863,8 @@ def set_inspector_property(property: str, value: float | str | bool,
                 or not isinstance(r.get("clipHandle"), str) or not r["clipHandle"]
                 or (clip_handle and r.get("clipHandle") != clip_handle)
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in values)
-                or not math.isclose(values[0], value, rel_tol=0, abs_tol=1e-6)):
+                or not (values[0] == value or (values[0] > 0 and value > 0
+                                               and abs(values[0] - value) <= min(1, value) * 1e-6))):
             return "Error: timed gain write unconfirmed. Verify the edit before retrying."
     return _fmt(r)
 
@@ -5150,6 +5161,8 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
             reply = _insert_xml(xml, require_project=True if summary.get("converter") == "native" else None,
                                 expected_token=destination_token)
         except (BridgeError, ValueError, OSError) as exc:
+            if isinstance(exc, UncertainImport):
+                summary["uncertain"] = True
             return FailedResult(_fmt({**summary, "status": "error", "error": str(exc)}))
         try:
             timelines = otio_adapter._otio_all_timelines(otio_adapter._otio_read_fcpx_string(xml))
@@ -5205,6 +5218,9 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
                 accepted += reply["status"] == "accepted"
             except (BridgeError, ValueError, OSError) as exc:
                 failed = index
+                if isinstance(exc, UncertainImport):
+                    entry["uncertain"] = True
+                    summary.update(uncertain=True, error=str(exc))
                 entry.update(status="error", error=str(exc))
         entries.append(entry)
     status = "accepted" if accepted else "imported"

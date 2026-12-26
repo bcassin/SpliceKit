@@ -15275,17 +15275,19 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *ses
     }
     // operationBegin and the host's initial sample can run editor callbacks.
     // A refusal here owns no changes, so it must never replay the old curve.
+    BOOL (^attached)(void) = ^BOOL{
+        return !session.closed && !sMixerGesture && SKEditActive(timeline, sequence) &&
+               SKEditObject(sequence, @"primaryObject") == primary && SpliceKit_singleGainSelection(timeline) == clip &&
+               (!handle || SpliceKit_resolveHandle(handle) == clip) && SpliceKit_gainClipInProject(primary, clip) &&
+               SpliceKit_timedGainStack(clip) == stack && SKEditObject(stack, @"audioLevelChannel") == channel;
+    };
     __block BOOL mayHaveWritten = NO;
     BOOL (^current)(void) = ^BOOL{
-        if (session.closed || sMixerGesture || !SKEditActive(timeline, sequence) ||
-            SKEditObject(sequence, @"primaryObject") != primary || SpliceKit_singleGainSelection(timeline) != clip ||
-            (handle && SpliceKit_resolveHandle(handle) != clip)) return NO;
+        if (!attached()) return NO;
         if (saved) {
             if (session.ducking != saved || !saved.selected ||
                 !SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, YES)) return NO;
-        } else if (!SpliceKit_gainClipInProject(primary, clip) || SpliceKit_timedGainStack(clip) != stack ||
-                   SKEditObject(stack, @"audioLevelChannel") != channel ||
-                   !SpliceKit_gainMatchesSnapshot(channel, before)) return NO;
+        } else if (!SpliceKit_gainMatchesSnapshot(channel, before)) return NO;
         SpliceKit_CMTime live = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
         if (!SpliceKit_isNumericTime(live) ||
             CMTimeCompare(CMTimeMakeWithEpoch(live.value, live.timescale, live.epoch),
@@ -15303,13 +15305,16 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *ses
     double actual = NAN;
     @try {
         if (wrote) actual = SpliceKit_checkedGain(channel, local);
+        NSDictionary *after = nil;
         if (saved && wrote && SpliceKit_gainEquals(actual, gain)) {
-            NSDictionary *after = SpliceKit_captureGain(channel);
+            after = SpliceKit_captureGain(channel);
             wrote = SpliceKit_gainPointMatches(before[@"keys"], after[@"keys"], local, gain) &&
                     SKEditSameItems(SKEditSelection(timeline), @[clip]) &&
                     SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, NO);
-            if (wrote) saved.expectedGain = after;
         }
+        // The setter or operationEnd can detach an otherwise readable channel.
+        if (wrote && !attached()) wrote = NO;
+        if (wrote && after) saved.expectedGain = after;
     } @catch (NSException *e) { wrote = NO; }
     if (!wrote || !SpliceKit_gainEquals(actual, gain)) {
         saved.selected = NO;
@@ -28791,6 +28796,10 @@ static void SpliceKit_handleClient(int clientFd) {
             NSDictionary *error = nil;
             NSDictionary *request = SpliceKit_readRequest(stream, &error);
             if (!request && !error) break;
+            if (!requestCount && !error &&
+                (![request[@"method"] isKindOfClass:NSString.class] || ![request[@"method"] length])) {
+                error = @{@"code": @(-32600), @"message": @"Invalid Request: method required"};
+            }
 
             NSMutableDictionary *response = [NSMutableDictionary dictionary];
             response[@"jsonrpc"] = @"2.0";
@@ -28839,6 +28848,9 @@ static void SpliceKit_handleClient(int clientFd) {
                 [line appendBytes:"\n" length:1];
                 if (!SpliceKit_writeLineToClientFd(clientFd, line)) break;
             }
+            // Only recover framing on established RPC streams. In particular,
+            // never interpret the body following an HTTP request line as RPC.
+            if (!requestCount) break;
         }
     }
 

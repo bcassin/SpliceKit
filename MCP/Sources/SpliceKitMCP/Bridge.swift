@@ -2,9 +2,28 @@ import Darwin
 import Foundation
 import MCP
 
-struct ToolFailure: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
+enum ToolFailure: LocalizedError {
+    case failure(String)
+    // The complete request, including the newline, was sent without a usable reply.
+    // Keep the method so a lost capability probe cannot be mistaken for a lost edit.
+    case lostReply(method: String, reason: String)
+
+    init(_ message: String) { self = .failure(message) }
+
+    var importFailure: [String: Value]? {
+        guard case .lostReply("fcpxml.import", let reason) = self else { return nil }
+        return ["status": "error", "uncertain": true,
+                "error": .string("\(reason) Inspect the project in Final Cut Pro before retrying.")]
+    }
+
+    var message: String {
+        switch self {
+        case .failure(let message): return message
+        case .lostReply(_, let reason):
+            if let importFailure, let report = try? Value.object(importFailure).json() { return report }
+            return reason
+        }
+    }
     var errorDescription: String? { message }
 }
 
@@ -105,6 +124,7 @@ actor Bridge {
     private func exchange(_ request: BridgeRequest) throws -> Value {
         // A cancelled workflow may have been queued behind another request.
         try Task.checkCancellation()
+        var sentRequest = false
         do {
             try connect()
             sequence += 1
@@ -121,6 +141,7 @@ actor Bridge {
                     sent += count
                 }
             }
+            sentRequest = true
             var searchStart = buffered.startIndex
             var chunk = [UInt8](repeating: 0, count: 64 * 1024)
             while true {
@@ -191,6 +212,7 @@ actor Bridge {
             socket = -1
             buffered.removeAll()
             // A write may already have taken effect. Reconnect on the next call.
+            if sentRequest { throw ToolFailure.lostReply(method: request.method, reason: error.localizedDescription) }
             throw error
         }
     }
