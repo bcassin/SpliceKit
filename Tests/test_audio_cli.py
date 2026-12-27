@@ -1,6 +1,7 @@
 """Run the standalone analyzers against disposable mono PCM audio on macOS."""
 import json
 import math
+import platform
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SWIFT_TARGET = f"{platform.machine()}-apple-macosx14.0"
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Audio helpers require AVFoundation")
@@ -21,7 +23,7 @@ class AudioCLITests(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.folder = Path(directory.name)
         for name in ("silence-detector", "beat-detector", "structure-analyzer"):
-            subprocess.run(["xcrun", "swiftc", ROOT / "Tools" / f"{name}.swift",
+            subprocess.run(["xcrun", "swiftc", "-target", SWIFT_TARGET, ROOT / "Tools" / f"{name}.swift",
                             "-module-cache-path", cls.folder / "modules", "-o", cls.folder / name],
                            check=True, timeout=120)
 
@@ -52,7 +54,7 @@ class AudioCLITests(unittest.TestCase):
 
     def test_silent_first_track_cannot_hide_a_second_track(self):
         path = self.folder / "two-tracks.mov"
-        subprocess.run(["xcrun", "swift", "-module-cache-path", self.folder / "modules",
+        subprocess.run(["xcrun", "swift", "-target", SWIFT_TARGET, "-module-cache-path", self.folder / "modules",
                         ROOT / "Tests/fixtures/two_audio_tracks.swift", self.silent, self.music, path],
                        check=True, timeout=120)
         result = self.invoke("silence-detector", path, "--threshold", "-35", "--padding", "0")
