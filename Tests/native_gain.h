@@ -641,20 +641,25 @@ static void checkInspectorOperationGuard(void) {
               !clip.operationDepth && !clip.removals && !clip.configurations);
     }
     puts("PASS a flat channel must support first-key verification before any setter runs");
-    {
+    for (NSNumber *changeShape in @[@NO, @YES]) {
         GainRecoveryClip *clip = gainRecoveryClip();
         gainProject(@[clip]).selectedItems = @[clip];
         NSDictionary *before = clip.channelState;
         __weak GainRecoveryClip *target = clip;
-        clip.afterSetter = ^{ target.gain = 0.5; };
+        clip.afterSetter = ^{
+            target.gain = 0.5;
+            if (changeShape.boolValue) target.interpolation = @"linear";
+        };
         clip.gainAfterRemoval = before[@"gain"];
         clip.failingEnds = 1;
         NSDictionary *response = SpliceKit_handleInspectorSet(timed);
-        CHECK(response[@"error"] && [response[@"partial"] isEqual:@NO] && [response[@"uncertain"] isEqual:@NO]);
-        CHECK([clip.channelState isEqual:before] && clip.timedWrites == 1 && !clip.staticWrites &&
-              !clip.configurations && !clip.operationDepth);
+        CHECK(response[@"error"] && [response[@"partial"] isEqual:changeShape] && [response[@"uncertain"] isEqual:changeShape]);
+        NSMutableDictionary *expected = [before mutableCopy];
+        if (changeShape.boolValue) expected[@"shape"] = @"linear";
+        CHECK([clip.channelState isEqual:expected]);
+        CHECK(clip.timedWrites == 1 && !clip.staticWrites && !clip.configurations && !clip.operationDepth);
     }
-    puts("PASS removing the inserted key can restore the original indefinite-time gain");
+    puts("PASS removing the inserted key can restore gain without overwriting a separate interpolation edit");
     for (NSString *change in @[@"stack", @"channel", @"point", @"afterSetter", @"overwrite", @"recovery", @"selection"]) {
         GainRecoveryClip *clip = gainRecoveryClip(), *replacement = gainRecoveryClip();
         replacement.points[@9] = @0.875;

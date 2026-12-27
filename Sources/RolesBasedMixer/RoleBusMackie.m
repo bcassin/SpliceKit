@@ -444,8 +444,12 @@ static void mc_push(NSData *message) {
             if (queued == 0xE0 || queued == 0xB0) drop = i;
             else if (mc_touchStrip(gMCQ[i]) == strip) {
                 touches++;
-                if (touches == 1 && mc_touchOn(gMCQ[i]) == mc_touchOn(message)) drop = i;
-                else if (touches == 2) older = i;
+                if (touches == 1 && mc_touchOn(gMCQ[i]) == mc_touchOn(message)) {
+                    // Keep the touch ahead of intervening controls such as Undo.
+                    gMCQ[i] = message;
+                    return;
+                }
+                if (touches == 2) older = i;
             }
         }
         if (drop == NSNotFound) drop = older;

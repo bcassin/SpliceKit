@@ -1714,15 +1714,19 @@ static void audioTests(void) {
         dispatch_semaphore_wait(sent, DISPATCH_TIME_FOREVER);
     };
     test("a queued project switch cannot consume an off-main undo while conversion is busy", ^BOOL{
-        return muteCase(YES, ^BOOL{
+        for (int queued = 0; queued < 2; ++queued) if (!muteCase(YES, ^BOOL{
+            NSString *first = seqKeyOf(rbm_root());
             gRBNBusy = YES;
+            if (queued) group(^{}); // A's look will run before B's undo notice.
             project(YES); host.playheadTime = start; host.isPlaying = YES;
             switched(); // sample now and queue the second baseline before the undo arrives
             disable(); postOffMain(NSUndoManagerDidUndoChangeNotification);
             if (!drainMain() || rebuilds() != 0) return FAILED;
             rbn_finish(@"done", NO); if (rebuilds() != 1) return FAILED;
+            if (queued && ![gMuteEdits containsObject:first]) return FAILED;
             rbg_pollMixes(); return rebuilds() == 0 ? YES : FAILED;
-        });
+        })) return FAILED;
+        return YES;
     });
     test("an undo reported on another thread is handled on the main one", ^BOOL{
         return muteCase(YES, ^BOOL{

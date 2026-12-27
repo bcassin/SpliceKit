@@ -14905,12 +14905,10 @@ static BOOL SpliceKit_restoreTimedGain(id channel, NSDictionary *before, NSDicti
             }
             [remaining removeObjectIdenticalTo:key];
             expected = @{@"gain": observed[@"gain"], @"keys": remaining};
-            if (!matches(expected)) {
-                // Removing the inserted key may also restore the indefinite-time sample.
-                if ([observed[@"gain"] isEqual:before[@"gain"]]) return NO;
-                expected = @{@"gain": before[@"gain"], @"keys": remaining};
-                if (!matches(expected)) return NO;
-            }
+            // Only one insertion was authorized. Once its removal leaves the
+            // original gain, any remaining shape change may be another edit.
+            if ([observed[@"gain"] isEqual:before[@"gain"]] || !matches(expected))
+                return matches(before);
         }
         // configureWithChannelState: merges points. Skip it if removal
         // already restored the curve, and recheck after every callback.

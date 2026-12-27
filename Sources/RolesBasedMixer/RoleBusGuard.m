@@ -391,7 +391,9 @@ static void rbg_muteSoon(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         gMutePending = NO;
         if (gOwnEdit || gEnforcing) return; // the next poll makes it up
-        @try { rbg_muteLook(); } @catch (id e) { rb_log(@"mute check exception %@", e); }
+        // A different project may now be active. Only consume changes if
+        // that project has its own waiting edit.
+        @try { rbg_muteSample(YES); } @catch (id e) { rb_log(@"mute check exception %@", e); }
     });
 }
 // A project opened, or was open before the mixer started. Read its mixes before

@@ -308,6 +308,23 @@ static void hardwareTests(void) {
         [host.undoManager undo];
         return dialogue().gain == 0.5 && !host.undoManager.canUndo;
     });
+    surfaceTest("a duplicate touch at capacity stays before Undo and blocks motion until a fresh press", ^BOOL{
+        const uint8_t button[] = {0x90, 0x60, 127};
+        for (int i = 0; i < 1998; ++i) mc_bytes(button, sizeof button);
+        const uint8_t controls[] = {0x90, 0x68, 127, 0x90, 0x51, 127, 0x90, 0x68, 1};
+        mc_bytes(controls, sizeof controls);
+        if (gMCQ.count != 2000 || ![gMCQ[1998] isEqual:[NSData dataWithBytes:controls + 6 length:3]]) return FAILED;
+        mc_drain();
+        surfacePacket(0xe0, 6, 109);
+        if (!gMC[0].touch || !gMC[0].block || dialogue().gain != 0.5 || gEditDepth || host.undoManager.canUndo) return FAILED;
+        surfacePacket(0x80, 0x68, 0);
+        surfacePacket(0xe0, 6, 109);
+        if (dialogue().gain != 0.5 || gEditDepth) return FAILED;
+        surfacePacket(0x90, 0x68, 127);
+        surfacePacket(0xe0, 6, 109);
+        surfacePacket(0x80, 0x68, 0);
+        return dialogue().gain == 1 && !gEditDepth && host.undoManager.canUndo;
+    });
     surfaceTest("a mute nobody can read is shown as unknown, not as a dark lamp alone", ^BOOL{
         void (^poll)(void) = ^{ for (int i = 0; i < 12; ++i) rr_poll(); }; // the state is read at 2 Hz
         FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
