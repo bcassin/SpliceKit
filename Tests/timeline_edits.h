@@ -69,6 +69,7 @@ static double markerSeconds(FixtureMarker *marker) {
 @property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename, misplaceMarker, failAction;
 @property NSUInteger openActions, undoSteps;
 @property (strong) id module;
+@property (strong) NSMutableArray *dialogs;
 @property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall, mismatchSplit, expireSplit;
 @property (strong) SKTimelineRequest *bladeRequest;
 @property int32_t fps;
@@ -92,6 +93,8 @@ static double markerSeconds(FixtureMarker *marker) {
     if (self.ignoreRestore && self.blades && items.firstObject == self.clips.lastObject) return;
     [super setSelectedItems:items];
 }
+- (void)pasteSomeAttributes:(id)sender { CHECK(NSThread.isMainThread); [self.dialogs addObject:@"pasteSomeAttributes:"]; }
+- (void)removeAttributes:(id)sender { CHECK(NSThread.isMainThread); [self.dialogs addObject:@"removeAttributes:"]; }
 - (id)timelineModule { return self.module ?: self; }
 - (id)sequence { return self.otherSequence ?: self; }
 - (CMTime)duration { return CMTimeMake(60, 1); }
@@ -238,6 +241,7 @@ static FixtureTimeline *editFixture(void) {
     host.selectedItems = @[host.clips.lastObject];
     host.playhead = (SpliceKit_CMTime){3, 1, 1, 0};
     host.targets = [NSMutableArray array];
+    host.dialogs = [NSMutableArray array];
     host.markers = [NSMutableArray array];
     host.splits = [NSMutableArray array];
     host.deletions = [NSMutableArray array];
@@ -464,7 +468,75 @@ static void checkMarkerPlacement(void) {
     puts("PASS markers land in clip time, keep their names, undo once and report a misplaced or unconvertible time");
 }
 
+// The handler must return while the action is still inside its modal loop.
+// Like a modal command: the action returns only after its dialog closes.
+@interface FixtureDialogWindow : NSWindow
+@property (strong) NSWindow *fixtureDialog;
+@property BOOL closed, finished;
+@end
+@implementation FixtureDialogWindow
+- (NSWindow *)attachedSheet { return self.fixtureDialog; }
+- (void)openDialog:(id)sender {
+    self.fixtureDialog = [NSWindow new];
+    self.fixtureDialog.title = @"Fixture Dialog";
+    for (int i = 0; i < 200 && !self.closed; i++) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    self.fixtureDialog = nil;
+    self.finished = YES;
+}
+@end
+
+static void checkMenuDialog(void) {
+    NSApplication *app = NSApplication.sharedApplication;
+    NSMenu *previous = app.mainMenu, *main = [NSMenu new], *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+    FixtureDialogWindow *window = [[FixtureDialogWindow alloc] initWithContentRect:NSMakeRect(0, 0, 10, 10)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    edit.autoenablesItems = NO;
+    [edit addItemWithTitle:@"Fixture…" action:@selector(openDialog:) keyEquivalent:@""].target = window;
+    [main addItemWithTitle:@"Edit" action:nil keyEquivalent:@""].submenu = edit;
+    app.mainMenu = main;
+    __block NSDictionary *result = nil;
+    __block BOOL finishedFirst = NO;
+    useMainQueue = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        NSDictionary *reply = SpliceKit_handleMenuExecute(@{@"menuPath":@[@"Edit", @"Fixture…"]});
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{
+            finishedFirst = window.finished;
+            result = reply;
+            window.closed = YES;
+        });
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    });
+    for (int i = 0; i < 300 && !(result && window.finished); i++) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    CHECK([result[@"dialog"] isEqual:@"open"] && [result[@"dialogTitle"] isEqual:@"Fixture Dialog"] && !finishedFirst);
+    useMainQueue = NO;
+    app.mainMenu = previous;
+    [window close];
+    puts("PASS a menu command that opens a dialog replies while the dialog is open");
+}
+
+static void checkAttributeDialogs(void) {
+    for (NSArray *names in @[@[@"pasteAttributes", @"pasteSomeAttributes:"], @[@"removeAttributes", @"removeAttributes:"]]) {
+        for (NSString *missing in @[@"", names[1]]) {
+            FixtureTimeline *host = editFixture();
+            host.missing = missing;
+            __block NSDictionary *result = nil;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                NSDictionary *reply = SpliceKit_handleTimelineAction(@{@"action":names[0]});
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopDefaultMode, ^{ result = reply; });
+                CFRunLoopWakeUp(CFRunLoopGetMain());
+            });
+            for (int i = 0; i < 100 && !result; i++) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+            CHECK(result && !result[@"error"] == !missing.length);
+            CHECK([host.dialogs isEqual:missing.length ? @[] : @[names[1]]]);
+        }
+    }
+    puts("PASS paste and remove attributes use Final Cut Pro's commands on the main run loop and report refusal");
+}
+
 static void checkTimedEdits(void) {
+    checkAttributeDialogs();
+    checkMenuDialog();
     checkTranscriptEdits();
     checkSceneEdits();
     FixtureTimeline *host = editFixture();

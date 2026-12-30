@@ -2833,6 +2833,44 @@ static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName) {
     return result;
 }
 
+static NSWindow *SpliceKit_openDialog(void) {
+    if (NSApp.modalWindow) return NSApp.modalWindow;
+    for (NSWindow *window in NSApp.windows) if (window.attachedSheet) return window.attachedSheet;
+    return nil;
+}
+
+// Some actions run a modal loop and return only when their dialog closes. Fired
+// inside an RPC, they hold it until the 20s timeout and look like a failure.
+// Start the action on its own run loop turn, then wait briefly for the dialog so
+// the next dialog.* call finds it. RPC blocks still run inside the modal loop.
+static NSDictionary *SpliceKit_runDialogAction(NSDictionary *(^fire)(void)) {
+    // A caller on the main thread is the app itself, where blocking is normal.
+    if (NSThread.isMainThread) return fire();
+    __block NSWindow *previous = nil;
+    __block NSDictionary *outcome = nil;
+    SpliceKit_executeOnMainThread(^{ previous = SpliceKit_openDialog(); });
+    NSObject *lock = [NSObject new];
+    // A main queue block would stop that queue for as long as the dialog is open.
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        NSDictionary *done = nil;
+        @try { done = fire(); }
+        @catch (NSException *e) { done = @{@"error":[NSString stringWithFormat:@"Exception: %@", e.reason]}; }
+        @synchronized (lock) { outcome = done ?: @{@"error":@"Action returned no result"}; }
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    for (int i = 0; i < 30; i++) {
+        usleep(100000);
+        __block NSString *title = nil;
+        SpliceKit_executeOnMainThread(^{
+            NSWindow *window = SpliceKit_openDialog();
+            if (window && window != previous) title = window.title ?: @"";
+        });
+        if (title) return @{@"status":@"ok", @"dialog":@"open", @"dialogTitle":title};
+        @synchronized (lock) { if (outcome) return outcome; }
+    }
+    return @{@"error":@"No dialog appeared within 3s. The action may still be running. Check dialog.detect before retrying"};
+}
+
 // Range responders take one sender argument and return nothing in Final Cut
 // Pro 12.4 and 13. Send them to the active timeline module or report failure.
 static NSDictionary *SpliceKit_sendRangeAction(NSString *selectorName) {
@@ -3051,7 +3089,7 @@ static NSDictionary *SpliceKit_timelineActions(void) {
         // Paste variants
         @"pasteAsConnected": @"pasteAnchored:",
         @"pasteEffects":     @"pasteEffects:",
-        @"pasteAttributes":  @"pasteAttributes:",
+        @"pasteAttributes":  @"pasteSomeAttributes:", // Edit > Paste Attributes…
         @"removeAttributes": @"removeAttributes:",
         @"copyAttributes":   @"copyAttributes:",
 
@@ -3648,6 +3686,14 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     // go only to the active timeline module and never to another responder.
     if ([@[@"setSelectionStart:", @"setSelectionEnd:", @"clearSelection:"] containsObject:selector])
         return SpliceKit_sendRangeAction(selector);
+
+    if ([@[@"pasteSomeAttributes:", @"removeAttributes:"] containsObject:selector]) {
+        NSMutableDictionary *receipt = [SpliceKit_runDialogAction(^{
+            return SpliceKit_sendTimelineAction(selector);
+        }) mutableCopy];
+        if (!receipt[@"error"]) receipt[@"action"] = selector;
+        return receipt ?: @{@"error":@"Action returned no result"};
+    }
 
     // First try on the timeline module directly (fastest, most specific)
     NSDictionary *result = SpliceKit_sendTimelineAction(selector);
@@ -13298,6 +13344,8 @@ NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params) {
     BOOL dryRun = [params[@"dry_run"] boolValue];
 
     __block NSDictionary *result = nil;
+    __block NSMenuItem *dialogItem = nil;
+    BOOL mayWait = !dryRun && !NSThread.isMainThread;
     SpliceKit_executeOnMainThread(^{
         @try {
             id app = ((id (*)(id, SEL))objc_msgSend)(
@@ -13340,11 +13388,27 @@ NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params) {
                 return;
             }
 
+            // An ellipsis means the item opens a dialog.
+            NSString *title = targetItem.title ?: @"";
+            if (mayWait && SKMenuTitle(title).length < title.length) {
+                dialogItem = targetItem;
+                return;
+            }
             result = SpliceKit_performMenuItem(app, targetItem, dryRun);
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
     });
+    if (dialogItem) {
+        NSMutableDictionary *receipt = [SpliceKit_runDialogAction(^{
+            return SpliceKit_performMenuItem(NSApp, dialogItem, NO);
+        }) mutableCopy];
+        if (!receipt[@"error"]) {
+            receipt[@"menuItem"] = dialogItem.title ?: @"";
+            receipt[@"action"] = NSStringFromSelector(dialogItem.action) ?: @"";
+        }
+        return receipt;
+    }
     return result ?: @{@"error": @"Menu execute failed"};
 }
 

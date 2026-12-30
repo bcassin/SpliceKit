@@ -290,8 +290,10 @@ void SpliceKit_log(NSString *format, ...) {}
 NSDictionary *SpliceKit_getSwizzleResults(void) { return @{}; }
 static BOOL timeoutMain;
 static dispatch_block_t deferredMain;
+static BOOL useMainQueue; // Hop threads as the app does, instead of running in place.
 void SpliceKit_executeOnMainThread(dispatch_block_t block) {
     if (timeoutMain) deferredMain = block;
+    else if (useMainQueue && !NSThread.isMainThread) dispatch_sync(dispatch_get_main_queue(), block);
     else block();
 }
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {}
