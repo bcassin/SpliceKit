@@ -5283,18 +5283,21 @@ static double SpliceKit_markerTimelineTime(id marker, id primary) {
 }
 
 // Adding and naming are separate Final Cut Pro actions. Group them so one Undo
-// removes the marker. Returns the error Final Cut Pro reports for the group.
+// removes the marker. Returns an error if Final Cut Pro refuses the group, even
+// when it gives no reason.
 static NSError *SpliceKit_performMarkerAction(id sequence, dispatch_block_t body) {
     SEL perform = NSSelectorFromString(@"performActionWithName:error:usingBlock:");
     if (![sequence respondsToSelector:perform]) { body(); return nil; }
     // An exception must not unwind through Final Cut Pro's open action.
     __block NSException *thrown = nil;
     NSError *error = nil;
-    ((BOOL (*)(id, SEL, id, NSError **, id))objc_msgSend)(sequence, perform, @"Add Marker", &error, ^(id context) {
+    BOOL accepted = ((BOOL (*)(id, SEL, id, NSError **, id))objc_msgSend)(sequence, perform, @"Add Marker", &error, ^(id context) {
         @try { body(); } @catch (NSException *e) { thrown = e; }
     });
     if (thrown) @throw thrown;
-    return error;
+    if (accepted || error) return error;
+    return [NSError errorWithDomain:@"SpliceKit" code:1
+                           userInfo:@{NSLocalizedDescriptionKey:@"Final Cut Pro did not confirm the marker"}];
 }
 
 // Marker times are relative to the project start. Final Cut Pro wants the range

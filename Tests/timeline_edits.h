@@ -66,7 +66,7 @@ static double markerSeconds(FixtureMarker *marker) {
 }
 
 @interface FixtureTimeline : TestTimeline
-@property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename, misplaceMarker, failAction;
+@property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename, misplaceMarker, failAction, refuseQuietly;
 @property NSUInteger openActions, undoSteps;
 @property (strong) id module;
 @property (strong) NSMutableArray *dialogs;
@@ -186,7 +186,7 @@ static double markerSeconds(FixtureMarker *marker) {
     self.openActions--;
     self.undoSteps++;
     if (self.failAction && error) *error = [NSError errorWithDomain:@"fixture" code:1 userInfo:nil];
-    return !self.failAction;
+    return !self.failAction && !self.refuseQuietly;
 }
 - (BOOL)actionAddMarkerToAnchoredObject:(id)target isToDo:(BOOL)todo isChapter:(BOOL)chapter
                               withRange:(SpliceKit_CMTimeRange)range error:(NSError **)error {
@@ -466,6 +466,12 @@ static void checkMarkerPlacement(void) {
         host.failAction = YES;
         CHECK([SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]})[@"status"] isEqual:@"partial"]);
         host.failAction = NO;
+        // Refused with no reason given.
+        host.refuseQuietly = YES;
+        result = SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]});
+        CHECK([result[@"status"] isEqual:@"partial"] && [result[@"lastError"] containsString:@"did not confirm"]);
+        CHECK([SpliceKit_handleTimelineAction(@{@"action":@"addTodoMarker"})[@"error"] containsString:@"did not confirm"]);
+        host.refuseQuietly = NO;
         NSUInteger added = host.targets.count;
         [host.clips.firstObject setInvalidTime:YES];
         CHECK([SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]})[@"status"] isEqual:@"error"]);
