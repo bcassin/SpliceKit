@@ -96,6 +96,7 @@ static double markerSeconds(FixtureMarker *marker) {
 }
 - (void)pasteSomeAttributes:(id)sender { CHECK(NSThread.isMainThread); [self.dialogs addObject:@"pasteSomeAttributes:"]; }
 - (void)removeAttributes:(id)sender { CHECK(NSThread.isMainThread); [self.dialogs addObject:@"removeAttributes:"]; }
+- (NSArray *)selectedItems:(BOOL)unused includeItemBeforePlayheadIfLast:(BOOL)include { return self.selectedItems; }
 - (id)timelineModule { return self.module ?: self; }
 - (id)sequence { return self.otherSequence ?: self; }
 - (CMTime)duration { return CMTimeMake(60, 1); }
@@ -539,6 +540,15 @@ static void checkAttributeDialogs(void) {
     puts("PASS paste and remove attributes use Final Cut Pro's commands on the main run loop and report refusal");
 }
 
+static void checkSelectedClips(void) {
+    FixtureTimeline *host = editFixture();
+    NSDictionary *(^selected)(void) = ^{ return SpliceKit_handleRequest(@{@"method":@"timeline.getSelectedClips"})[@"result"]; };
+    CHECK([selected()[@"selectedCount"] isEqual:@1] && [selected()[@"items"][0][@"index"] isEqual:@1]);
+    host.selectedItems = @[];
+    CHECK([selected()[@"selectedCount"] isEqual:@0] && [selected()[@"items"] isEqual:@[]]);
+    puts("PASS selected clips match the detailed timeline state");
+}
+
 // The pointer rests over another storyline clip, then over a connected clip.
 static void checkHoveredSelection(void) {
     for (NSNumber *connected in @[@NO, @YES]) {
@@ -558,6 +568,7 @@ static void checkTimedEdits(void) {
     checkAttributeDialogs();
     checkMenuDialog();
     checkHoveredSelection();
+    checkSelectedClips();
     checkTranscriptEdits();
     checkSceneEdits();
     FixtureTimeline *host = editFixture();

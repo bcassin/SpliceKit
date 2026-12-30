@@ -1451,6 +1451,17 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
     return SpliceKit_timelineGetDetailedState(SpliceKit_localMixerSession(), params);
 }
 
+// The selected rows of getDetailedState, so the two can never disagree.
+static NSDictionary *SpliceKit_timelineGetSelectedClips(SKMixerSession *session) {
+    NSDictionary *state = SpliceKit_timelineGetDetailedState(session, @{@"limit":@10000});
+    if (!state || state[@"error"]) return state;
+    NSArray *selected = [state[@"items"] filteredArrayUsingPredicate:
+        [NSPredicate predicateWithBlock:^BOOL(NSDictionary *item, NSDictionary *bindings) {
+            return [item[@"selected"] boolValue];
+        }]] ?: @[];
+    return @{@"selectedCount":@(selected.count), @"items":selected};
+}
+
 #pragma mark - Spine Manipulation (spine.*)
 //
 // Direct manipulation of the timeline spine's containedItems array.
@@ -28349,6 +28360,8 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
         result = SpliceKit_handleTimelineGetState(params);
     } else if ([method isEqualToString:@"timeline.getDetailedState"]) {
         result = SpliceKit_timelineGetDetailedState(session, params);
+    } else if ([method isEqualToString:@"timeline.getSelectedClips"]) {
+        result = SpliceKit_timelineGetSelectedClips(session);
     } else if ([method isEqualToString:@"timeline.setRange"]) {
         result = SpliceKit_handleSetRange(params);
     } else if ([method isEqualToString:@"timeline.addMarkers"]) {
