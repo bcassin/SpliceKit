@@ -66,7 +66,7 @@ static double markerSeconds(FixtureMarker *marker) {
 }
 
 @interface FixtureTimeline : TestTimeline
-@property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename, misplaceMarker, failAction, refuseQuietly;
+@property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename, misplaceMarker, failAction, refuseQuietly, rollBack;
 @property NSUInteger openActions, undoSteps;
 @property (strong) id module;
 @property (strong) NSMutableArray *dialogs;
@@ -181,9 +181,11 @@ static double markerSeconds(FixtureMarker *marker) {
         if (t >= c.left && t < c.left + c.length) self.selectedItems = @[c];
 }
 - (BOOL)performActionWithName:(NSString *)name error:(NSError **)error usingBlock:(void (^)(id))block {
+    NSArray *before = [self.markers copy];
     self.openActions++;
     block(self);
     self.openActions--;
+    if (self.rollBack) [self.markers setArray:before];
     self.undoSteps++;
     if (self.failAction && error) *error = [NSError errorWithDomain:@"fixture" code:1 userInfo:nil];
     return !self.failAction && !self.refuseQuietly;
@@ -466,12 +468,19 @@ static void checkMarkerPlacement(void) {
         host.failAction = YES;
         CHECK([SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]})[@"status"] isEqual:@"partial"]);
         host.failAction = NO;
-        // Refused with no reason given.
+        // Refused with no reason given, with the marker left behind or taken back out.
         host.refuseQuietly = YES;
-        result = SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]});
-        CHECK([result[@"status"] isEqual:@"partial"] && [result[@"lastError"] containsString:@"did not confirm"]);
-        CHECK([SpliceKit_handleTimelineAction(@{@"action":@"addTodoMarker"})[@"error"] containsString:@"did not confirm"]);
-        host.refuseQuietly = NO;
+        for (NSNumber *rollBack in @[@NO, @YES]) {
+            BOOL gone = host.rollBack = rollBack.boolValue;
+            NSUInteger count = host.markers.count;
+            result = SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2, @"name":@"refused"}, @{@"time":@3}]});
+            CHECK([result[@"status"] isEqual:gone ? @"error" : @"partial"]);
+            CHECK([result[@"applied"] isEqual:gone ? @0 : @1] && host.markers.count == count + (gone ? 0 : 1));
+            CHECK([result[@"markers"] count] == 1 && [result[@"markers"][0][@"success"] boolValue] == !gone);
+            CHECK([result[@"lastError"] containsString:@"did not confirm"]);
+            CHECK([SpliceKit_handleTimelineAction(@{@"action":@"addTodoMarker"})[@"error"] containsString:@"did not confirm"]);
+        }
+        host.refuseQuietly = host.rollBack = NO;
         NSUInteger added = host.targets.count;
         [host.clips.firstObject setInvalidTime:YES];
         CHECK([SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]})[@"status"] isEqual:@"error"]);

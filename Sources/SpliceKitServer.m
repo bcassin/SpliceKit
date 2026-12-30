@@ -5292,6 +5292,13 @@ static id SpliceKit_uniqueNewMarker(NSArray *before, id clip) {
     return nil;
 }
 
+static BOOL SpliceKit_sameMarkers(NSArray *before, id clip) {
+    NSArray *after = SpliceKit_clipMarkers(clip);
+    if (!before || after.count != before.count) return NO;
+    for (id old in before) if ([after indexOfObjectIdenticalTo:old] == NSNotFound) return NO;
+    return YES;
+}
+
 static BOOL SpliceKit_convertsRanges(id item, SEL convert);
 
 // Where a marker sits in primary storyline time, or NAN if that is unavailable.
@@ -5353,8 +5360,8 @@ static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *m
                 entry[@"error"] = @"Cannot convert the marker time to the clip's own time";
                 break;
             }
+            NSArray *before = SpliceKit_clipMarkers(target);
             NSError *failure = SpliceKit_performMarkerAction(edit.sequence, ^{
-                NSArray *before = SpliceKit_clipMarkers(target);
                 NSError *err = nil;
                 typedef BOOL (*AddMarker)(id, SEL, id, BOOL, BOOL, CMTimeRange, NSError **);
                 if (![edit matches] || !((AddMarker)objc_msgSend)(edit.sequence, add, target, [kind isEqual:@"todo"],
@@ -5388,7 +5395,13 @@ static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *m
                 }
                 entry[@"warning"] = err.localizedDescription ?: @"Marker added, name could not be confirmed";
             });
-            if (failure && !entry[@"error"] && !entry[@"warning"])
+            if (failure && [entry[@"success"] boolValue] && SpliceKit_sameMarkers(before, target)) {
+                // Final Cut Pro took the marker back out when it refused the group.
+                --applied;
+                entry[@"success"] = @NO;
+                entry[@"warning"] = nil;
+                entry[@"error"] = failure.localizedDescription ?: @"Final Cut Pro did not add the marker";
+            } else if (failure && !entry[@"error"] && !entry[@"warning"])
                 entry[@"warning"] = failure.localizedDescription ?: @"Final Cut Pro did not confirm the marker";
         } @catch (NSException *e) {
             entry[[entry[@"success"] boolValue] ? @"warning" : @"error"] = e.reason ?: @"Unconfirmed marker operation";
