@@ -70,6 +70,7 @@ static double markerSeconds(FixtureMarker *marker) {
 @property NSUInteger openActions, undoSteps;
 @property (strong) id module;
 @property (strong) NSMutableArray *dialogs;
+@property (strong) id hovered;
 @property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall, mismatchSplit, expireSplit;
 @property (strong) SKTimelineRequest *bladeRequest;
 @property int32_t fps;
@@ -170,6 +171,10 @@ static double markerSeconds(FixtureMarker *marker) {
 - (void)selectClipAtPlayhead:(id)sender {
     if (self.ignoreSelection) return;
     if (self.replaceOnSelect) CHECK([@"changed" writeToURL:timelineMedia atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    if (self.hovered) {
+        self.selectedItems = @[self.hovered];
+        return;
+    }
     double t = SpliceKit_secondsFromTime(self.playhead);
     for (FixtureAnchoredClip *c in self.clips)
         if (t >= c.left && t < c.left + c.length) self.selectedItems = @[c];
@@ -534,9 +539,25 @@ static void checkAttributeDialogs(void) {
     puts("PASS paste and remove attributes use Final Cut Pro's commands on the main run loop and report refusal");
 }
 
+// The pointer rests over another storyline clip, then over a connected clip.
+static void checkHoveredSelection(void) {
+    for (NSNumber *connected in @[@NO, @YES]) {
+        FixtureTimeline *host = editFixture();
+        host.hovered = connected.boolValue ? piece(0, 12, 0) : host.clips.lastObject;
+        CHECK([SpliceKit_handleTimelineAction(@{@"action":@"selectClipAtPlayhead"})[@"status"] isEqual:@"ok"]);
+        CHECK([host.selectedItems isEqual:@[host.clips.firstObject]]);
+        host.ignoreSelection = YES;
+        host.selectedItems = @[host.clips.lastObject];
+        CHECK(SpliceKit_handleTimelineAction(@{@"action":@"selectClipAtPlayhead"})[@"error"]);
+        CHECK([host.selectedItems isEqual:@[host.clips.lastObject]]);
+    }
+    puts("PASS select at playhead ignores the clip under the pointer and still reports a refused selection");
+}
+
 static void checkTimedEdits(void) {
     checkAttributeDialogs();
     checkMenuDialog();
+    checkHoveredSelection();
     checkTranscriptEdits();
     checkSceneEdits();
     FixtureTimeline *host = editFixture();
