@@ -1298,10 +1298,12 @@ static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session,
 
             // Selected items (get set for checking)
             NSSet *selectedSet = nil;
+            NSArray *selectedItems = nil;
             SEL selItemsSel = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
             if ([timeline respondsToSelector:selItemsSel]) {
                 id selItems = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, selItemsSel, NO, NO);
                 if ([selItems isKindOfClass:[NSArray class]]) {
+                    selectedItems = selItems;
                     selectedSet = [NSSet setWithArray:selItems];
                     state[@"selectedCount"] = @([(NSArray *)selItems count]);
                 }
@@ -1335,13 +1337,12 @@ static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session,
                         picked = [arr indexesOfObjectsPassingTest:^BOOL(id item, NSUInteger i, BOOL *stop) {
                             return [selectedSet containsObject:item];
                         }];
-                        NSMutableSet *connected = [selectedSet mutableCopy];
                         rows = [arr objectsAtIndexes:picked];
-                        [connected minusSet:[NSSet setWithArray:rows]];
+                        NSSet *storyline = [NSSet setWithArray:rows];
                         Class marker = NSClassFromString(@"FFAnchoredTimeMarker");
-                        rows = [rows arrayByAddingObjectsFromArray:[connected.allObjects filteredArrayUsingPredicate:
+                        rows = [rows arrayByAddingObjectsFromArray:[(selectedItems ?: @[]) filteredArrayUsingPredicate:
                             [NSPredicate predicateWithBlock:^BOOL(id item, NSDictionary *bindings) {
-                                return !marker || ![item isKindOfClass:marker];
+                                return ![storyline containsObject:item] && (!marker || ![item isKindOfClass:marker]);
                             }]]];
                     }
                     NSInteger count = selectedOnly ? (NSInteger)rows.count : MIN((NSInteger)arr.count, limit);
@@ -1479,7 +1480,16 @@ static NSDictionary *SpliceKit_timelineGetSelectedClips(SKMixerSession *session)
     NSDictionary *state = SpliceKit_timelineGetDetailedState(session, @{@"selectedOnly":@YES});
     if (!state || state[@"error"]) return state;
     if (!state[@"selectedCount"]) return @{@"error": @"Cannot read the timeline selection"};
-    NSArray *selected = state[@"items"] ?: @[];
+    // Final Cut Pro's selection is not in timeline order. Storyline clips already
+    // are, by index. Sort the connected clips after them by start time, then lane.
+    NSArray *selected = [state[@"items"] ?: @[] sortedArrayWithOptions:NSSortStable
+        usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            if (a[@"index"] || b[@"index"])
+                return [a[@"index"] ?: @(NSIntegerMax) compare:b[@"index"] ?: @(NSIntegerMax)];
+            NSComparisonResult order = [a[@"startTime"][@"seconds"] ?: @(INFINITY) compare:
+                                        b[@"startTime"][@"seconds"] ?: @(INFINITY)];
+            return order ?: [a[@"lane"] ?: @0 compare:b[@"lane"] ?: @0];
+        }];
     return @{@"selectedCount":@(selected.count), @"items":selected};
 }
 

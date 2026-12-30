@@ -567,6 +567,16 @@ static void checkSelectedClips(void) {
     NSArray *items = selected()[@"items"];
     CHECK(items.count == 2 && [items[0][@"index"] isEqual:@(host.clips.count - 1)] && !items[1][@"index"]);
     CHECK(SpliceKit_resolveHandle(items[1][@"handle"]) == title && [items[1][@"selected"] isEqual:@YES]);
+    // Connected clips come back in timeline order, whatever order they were selected in.
+    NSArray *titles = @[piece(1, 1, 0), piece(4, 1, 0), piece(6, 1, 0), piece(9, 1, 0)];
+    for (NSArray *order in @[@[@2, @0, @3, @1], @[@3, @2, @1, @0]]) {
+        NSMutableArray *chosen = [NSMutableArray arrayWithObject:host.clips.lastObject];
+        for (NSNumber *i in order) [chosen insertObject:titles[i.unsignedIntegerValue] atIndex:0];
+        host.selectedItems = chosen;
+        items = selected()[@"items"];
+        CHECK(items.count == 5 && items[0][@"index"]);
+        for (NSUInteger i = 0; i < 4; i++) CHECK(SpliceKit_resolveHandle(items[i + 1][@"handle"]) == titles[i]);
+    }
     // Far past any page size, with every handle still valid.
     NSMutableArray *many = [NSMutableArray array];
     for (NSUInteger i = 0; i < 10050; i++) [many addObject:piece(i, 1, 0)];
@@ -577,7 +587,7 @@ static void checkSelectedClips(void) {
     CHECK(SpliceKit_resolveHandle(items[0][@"handle"]) == many.firstObject);
     host.missing = @"selectedItems:includeItemBeforePlayheadIfLast:";
     CHECK(!selected() && SpliceKit_handleRequest(@{@"method":@"timeline.getSelectedClips"})[@"error"]);
-    puts("PASS selected clips include connected clips and the end of a long storyline");
+    puts("PASS selected clips include connected clips, in timeline order, and the end of a long storyline");
 }
 
 // The pointer rests over another storyline clip, then over a connected clip.
