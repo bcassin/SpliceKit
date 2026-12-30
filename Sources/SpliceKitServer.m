@@ -73,6 +73,7 @@ static NSArray *SpliceKit_copyBrowserClipsForEvent(id event);
 static NSDictionary *SpliceKit_sendPlayerAction(NSString *selectorName);
 id SpliceKit_getActiveTimelineModule(void);
 static id SpliceKit_getEditorContainer(void);
+static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *markers);
 static id SpliceKit_getSelectedTimelineItem(id timeline);
 static id SpliceKit_getClipEffectStack(id clip);
 static id SpliceKit_getSelectedClipEffectStack(id timeline, id *outClip);
@@ -3629,72 +3630,18 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     }
 
     // addTodoMarker: doesn't exist as an IBAction on FFAnchoredTimelineModule or in the
-    // responder chain. Use the direct sequence method that batch markers also uses.
+    // responder chain. Add it at the playhead through the shared marker path.
     if ([action isEqualToString:@"addTodoMarker"]) {
-        __block NSDictionary *todoResult = nil;
+        __block NSDictionary *receipt = nil;
         SpliceKit_executeOnMainThread(^{
-            @try {
-                id timeline = SpliceKit_getActiveTimelineModule();
-                if (!timeline) { todoResult = @{@"error": @"No active timeline module. Is a project open?"}; return; }
-
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-                if (!sequence) { todoResult = @{@"error": @"No sequence in timeline"}; return; }
-
-                // Get playhead time for marker position
-                SpliceKit_CMTime playheadTime = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
-                SpliceKit_CMTime frameDur = {100, 2400, 1, 0};
-                SEL fdSel = NSSelectorFromString(@"frameDuration");
-                if ([sequence respondsToSelector:fdSel]) {
-                    SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                    if (fd.timescale > 0) frameDur = fd;
-                }
-
-                // Find the clip at the playhead
-                id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                    ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-                id targetClip = primaryObj; // fallback to primary object
-                if (primaryObj && [primaryObj respondsToSelector:@selector(containedItems)]) {
-                    id items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-                    if ([items isKindOfClass:[NSArray class]]) {
-                        SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-                        if ([primaryObj respondsToSelector:erSel]) {
-                            for (id item in (NSArray *)items) {
-                                @try {
-                                    SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                        primaryObj, erSel, item);
-                                    double clipStart = (range.start.timescale > 0) ? (double)range.start.value / range.start.timescale : 0;
-                                    double clipDur = (range.duration.timescale > 0) ? (double)range.duration.value / range.duration.timescale : 0;
-                                    double ph = (playheadTime.timescale > 0) ? (double)playheadTime.value / playheadTime.timescale : 0;
-                                    if (ph >= clipStart - 0.01 && ph < clipStart + clipDur + 0.01) {
-                                        targetClip = item;
-                                        break;
-                                    }
-                                } @catch (NSException *e) {}
-                            }
-                        }
-                    }
-                }
-
-                SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
-                if (![sequence respondsToSelector:addSel]) {
-                    todoResult = @{@"error": @"Sequence does not support actionAddMarkerToAnchoredObject:"};
-                    return;
-                }
-
-                SpliceKit_CMTimeRange range = {playheadTime, frameDur};
-                NSError *err = nil;
-                typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-                BOOL ok = ((AddMarkerFn)objc_msgSend)(sequence, addSel, targetClip, YES, NO, range, &err);
-                if (ok) {
-                    todoResult = @{@"action": @"addTodoMarker", @"status": @"ok"};
-                } else {
-                    todoResult = @{@"error": err ? [err localizedDescription] : @"Failed to add todo marker"};
-                }
-            } @catch (NSException *e) {
-                todoResult = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-            }
+            SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+            double now = CMTimeGetSeconds(SKEditTime(edit.timeline, @"playheadTime"));
+            receipt = edit && isfinite(now) ?
+                SpliceKit_addMarkers(edit, @[@{@"time":@(now - edit.origin), @"kind":@"todo"}]) :
+                @{@"lastError":@"Cannot verify the playhead. Is a project open?"};
         });
-        return todoResult ?: @{@"error": @"Failed to add todo marker"};
+        if ([receipt[@"status"] isEqual:@"ok"]) return @{@"action":@"addTodoMarker", @"status":@"ok"};
+        return @{@"error":receipt[@"lastError"] ?: @"Failed to add todo marker"};
     }
 
     // Mark In, Mark Out and Clear Selection also exist on the browser, so they
@@ -3766,6 +3713,21 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
             // === Marker Operations ===
             // Markers are owned by the sequence, not the timeline module. The action
             // methods live on FFAnchoredSequence and take the marker object directly.
+            // Given a clip, they throw inside an open edit, and the next Undo crashes.
+            id (^getMarker)(void) = ^id {
+                id marker = nil;
+                if (params[@"marker"]) {
+                    marker = SpliceKit_resolveHandle(params[@"marker"]);
+                } else {
+                    id selected = getSelectedItems();
+                    if ([selected respondsToSelector:@selector(firstObject)])
+                        marker = ((id (*)(id, SEL))objc_msgSend)(selected, @selector(firstObject));
+                }
+                Class markerClass = objc_getClass("FFAnchoredTimeMarker");
+                if (markerClass && [marker isKindOfClass:markerClass]) return marker;
+                result = @{@"error": @"No marker found. Select a marker or pass marker handle."};
+                return nil;
+            };
 
             if ([action isEqualToString:@"changeMarkerType"]) {
                 // Change marker type: "chapter", "todo", "note"
@@ -3778,9 +3740,10 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
                 } else {
                     sel = NSSelectorFromString(@"actionChangeMarkerTypeToNote:error:");
                 }
-                id selectedItems = getSelectedItems();
+                id marker = getMarker();
+                if (!marker) return;
                 NSError *error = nil;
-                ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, selectedItems, &error);
+                ((void (*)(id, SEL, id, NSError **))objc_msgSend)(sequence, sel, marker, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"type": type, @"status": @"ok"};
                 return;
@@ -3789,20 +3752,12 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
             if ([action isEqualToString:@"changeMarkerName"]) {
                 // Rename a marker: requires marker handle and new name
                 NSString *name = params[@"name"];
-                NSString *markerHandle = params[@"marker"];
                 if (!name) { result = @{@"error": @"name parameter required"}; return; }
-                id marker = markerHandle ? SpliceKit_resolveHandle(markerHandle) : nil;
-                if (!marker) {
-                    // Try to use selected marker
-                    id selected = getSelectedItems();
-                    if ([selected respondsToSelector:@selector(firstObject)]) {
-                        marker = ((id (*)(id, SEL))objc_msgSend)(selected, @selector(firstObject));
-                    }
-                }
-                if (!marker) { result = @{@"error": @"No marker found. Select a marker or pass marker handle."}; return; }
+                id marker = getMarker();
+                if (!marker) return;
                 NSError *error = nil;
                 SEL sel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(timeline, sel, name, marker, &error);
+                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(sequence, sel, name, marker, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"name": name, @"status": @"ok"};
                 return;
@@ -3810,29 +3765,24 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
 
             if ([action isEqualToString:@"markMarkerCompleted"]) {
                 // Mark a todo marker as completed
-                id marker = params[@"marker"] ? SpliceKit_resolveHandle(params[@"marker"]) : nil;
-                if (!marker) {
-                    id selected = getSelectedItems();
-                    if ([selected respondsToSelector:@selector(firstObject)]) {
-                        marker = ((id (*)(id, SEL))objc_msgSend)(selected, @selector(firstObject));
-                    }
-                }
-                if (!marker) { result = @{@"error": @"No marker found"}; return; }
+                id marker = getMarker();
+                if (!marker) return;
                 NSError *error = nil;
                 SEL sel = NSSelectorFromString(@"actionMarkMarkerAsCompleted:marker:error:");
                 BOOL completed = [params[@"completed"] boolValue];
-                ((void (*)(id, SEL, BOOL, id, NSError **))objc_msgSend)(timeline, sel, completed, marker, &error);
+                ((void (*)(id, SEL, BOOL, id, NSError **))objc_msgSend)(sequence, sel, completed, marker, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"status": @"ok"};
                 return;
             }
 
             if ([action isEqualToString:@"removeMarker"]) {
-                id marker = params[@"marker"] ? SpliceKit_resolveHandle(params[@"marker"]) : nil;
-                if (!marker) { result = @{@"error": @"marker handle required"}; return; }
+                if (!params[@"marker"]) { result = @{@"error": @"marker handle required"}; return; }
+                id marker = getMarker();
+                if (!marker) return;
                 NSError *error = nil;
                 SEL sel = NSSelectorFromString(@"actionRemoveMarker:error:");
-                ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, marker, &error);
+                ((void (*)(id, SEL, id, NSError **))objc_msgSend)(sequence, sel, marker, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"status": @"ok"};
                 return;
@@ -5246,34 +5196,56 @@ static SpliceKit_CMTime SpliceKit_buildCMTime(double seconds, id timeline) {
     return t;
 }
 
-static NSArray *SpliceKit_markerList(id sequence, SpliceKit_CMTimeRange range) {
-    SEL list = NSSelectorFromString(@"markersInTimeRange:");
-    if (![sequence respondsToSelector:list]) return nil;
-    id values = ((id (*)(id, SEL, SpliceKit_CMTimeRange))objc_msgSend)(sequence, list, range);
+// Final Cut Pro keeps markers on the clip they belong to, as an unordered set.
+static NSArray *SpliceKit_clipMarkers(id clip) {
+    SEL list = NSSelectorFromString(@"markerAnchoredItems");
+    if (![clip respondsToSelector:list]) return nil;
+    id values = ((id (*)(id, SEL))objc_msgSend)(clip, list);
+    if (!values) return @[];
     if ([values isKindOfClass:NSSet.class]) return [values allObjects];
     return [values isKindOfClass:NSArray.class] ? [values copy] : nil;
 }
 
-static id SpliceKit_uniqueNewMarker(NSArray *before, NSArray *after, id clip) {
+static id SpliceKit_uniqueNewMarker(NSArray *before, id clip) {
+    NSArray *after = SpliceKit_clipMarkers(clip);
     if (!before || after.count != before.count + 1) return nil;
     for (id old in before) if ([after indexOfObjectIdenticalTo:old] == NSNotFound) return nil;
-    id added = nil;
-    for (id marker in after) {
-        if ([before indexOfObjectIdenticalTo:marker] != NSNotFound) continue;
-        if (added) return nil;
-        added = marker;
-    }
-    id owner = SKEditObject(added, @"anchoredObject") ?: SKEditObject(added, @"parentObject");
-    if (owner) return owner == clip ? added : nil;
-    NSArray *markers = SKEditObject(clip, @"markers");
-    if ([markers isKindOfClass:NSSet.class]) markers = [(NSSet *)markers allObjects];
-    return [markers isKindOfClass:NSArray.class] && [markers indexOfObjectIdenticalTo:added] != NSNotFound ? added : nil;
+    for (id marker in after) if ([before indexOfObjectIdenticalTo:marker] == NSNotFound) return marker;
+    return nil;
 }
 
+static BOOL SpliceKit_convertsRanges(id item, SEL convert);
+
+// Where a marker sits in primary storyline time, or NAN if that is unavailable.
+static double SpliceKit_markerTimelineTime(id marker, id primary) {
+    SEL placed = NSSelectorFromString(@"clippedRangeInContainerSpace:");
+    if (!primary || ![marker respondsToSelector:placed] ||
+        [marker methodSignatureForSelector:placed].methodReturnLength != sizeof(CMTimeRange)) return NAN;
+    CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))STRET_MSG)(marker, placed, primary);
+    return CMTIME_IS_NUMERIC(range.start) ? CMTimeGetSeconds(range.start) : NAN;
+}
+
+// Adding and naming are separate Final Cut Pro actions. Group them so one Undo
+// removes the marker. Returns the error Final Cut Pro reports for the group.
+static NSError *SpliceKit_performMarkerAction(id sequence, dispatch_block_t body) {
+    SEL perform = NSSelectorFromString(@"performActionWithName:error:usingBlock:");
+    if (![sequence respondsToSelector:perform]) { body(); return nil; }
+    // An exception must not unwind through Final Cut Pro's open action.
+    __block NSException *thrown = nil;
+    NSError *error = nil;
+    ((BOOL (*)(id, SEL, id, NSError **, id))objc_msgSend)(sequence, perform, @"Add Marker", &error, ^(id context) {
+        @try { body(); } @catch (NSException *e) { thrown = e; }
+    });
+    if (thrown) @throw thrown;
+    return error;
+}
+
+// Marker times are relative to the project start. Final Cut Pro wants the range
+// in the clip's own time, which starts at its media timecode, not the timeline's.
 static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *markers) {
     SEL add = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
     SEL rename = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-    NSUInteger applied = 0;
+    __block NSUInteger applied = 0;
     NSMutableArray *results = [NSMutableArray array];
     for (NSDictionary *m in markers) {
         NSString *name = m[@"name"], *kind = m[@"kind"];
@@ -5286,40 +5258,61 @@ static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *m
             if (isfinite(aligned)) entry[@"timelineTime"] = @(aligned);
             NSDictionary *row = [edit rowAt:ticks / edit.frame.timescale];
             id target = row[@"item"];
-            if (!edit || !target || !isfinite(ticks) || ticks < -0x1p63 || ticks >= 0x1p63 ||
+            if (!target || !isfinite(ticks) || ticks < -0x1p63 || ticks >= 0x1p63 ||
                 ![edit.sequence respondsToSelector:add] || ![edit matches]) {
                 entry[@"error"] = @"Cannot confirm clip at marker time on the original timeline";
                 break;
             }
-            SpliceKit_CMTimeRange range = {{(int64_t)ticks, edit.frame.timescale, 1, 0},
-                {edit.frame.value, edit.frame.timescale, 1, 0}};
-            NSArray *before = name.length ? SpliceKit_markerList(edit.sequence, range) : nil;
-            NSError *err = nil;
-            typedef BOOL (*AddMarker)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-            if (![edit matches] || !((AddMarker)objc_msgSend)(edit.sequence, add, target, [kind isEqual:@"todo"],
-                    [kind isEqual:@"chapter"], range, &err) || err) {
-                entry[@"error"] = err.localizedDescription ?: @"Marker addition failed or the timeline changed";
+            CMTime at = CMTimeMake((int64_t)ticks, edit.frame.timescale);
+            SEL convert = NSSelectorFromString(@"containerToLocalTimeRange:container:");
+            CMTimeRange local = SpliceKit_convertsRanges(target, convert) ?
+                ((CMTimeRange (*)(id, SEL, CMTimeRange, id))STRET_MSG)(target, convert, CMTimeRangeMake(at, edit.frame),
+                                                                      edit.primary) : kCMTimeRangeInvalid;
+            if (!CMTIME_IS_NUMERIC(local.start) || !CMTIME_IS_NUMERIC(local.duration)) {
+                entry[@"error"] = @"Cannot convert the marker time to the clip's own time";
                 break;
             }
-            ++applied;
-            entry[@"success"] = @YES;
-            if (![edit matches]) {
-                entry[@"warning"] = @"Timeline changed after marker addition";
-                break;
-            }
-            if (!name.length) continue;
-            id added = SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target);
-            if (added && [edit.timeline respondsToSelector:rename] && [edit matches] &&
-                added == SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target)) {
-                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(edit.timeline, rename, name, added, &err);
-                if (!err && [edit matches] && [SKEditObject(added, @"displayName") isEqual:name] &&
-                    added == SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target)) continue;
-            }
-            entry[@"warning"] = err.localizedDescription ?: @"Marker added, name could not be confirmed";
+            NSError *failure = SpliceKit_performMarkerAction(edit.sequence, ^{
+                NSArray *before = SpliceKit_clipMarkers(target);
+                NSError *err = nil;
+                typedef BOOL (*AddMarker)(id, SEL, id, BOOL, BOOL, CMTimeRange, NSError **);
+                if (![edit matches] || !((AddMarker)objc_msgSend)(edit.sequence, add, target, [kind isEqual:@"todo"],
+                        [kind isEqual:@"chapter"], local, &err) || err) {
+                    entry[@"error"] = err.localizedDescription ?: @"Marker addition failed or the timeline changed";
+                    return;
+                }
+                ++applied;
+                entry[@"success"] = @YES;
+                if (![edit matches]) {
+                    entry[@"warning"] = @"Timeline changed after marker addition";
+                    return;
+                }
+                id added = SpliceKit_uniqueNewMarker(before, target);
+                double landed = SpliceKit_markerTimelineTime(added, edit.primary);
+                if (!added || !isfinite(landed)) {
+                    entry[@"warning"] = @"Marker added, position could not be confirmed";
+                    return;
+                }
+                if (fabs(landed - CMTimeGetSeconds(at)) > CMTimeGetSeconds(edit.frame) / 2) {
+                    entry[@"warning"] = [NSString stringWithFormat:@"Marker landed at %.3fs instead of %.3fs",
+                                         landed, CMTimeGetSeconds(at)];
+                    return;
+                }
+                if (!name.length) return;
+                // Markers are renamed by the sequence, not the timeline module.
+                if ([edit.sequence respondsToSelector:rename]) {
+                    ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(edit.sequence, rename, name, added, &err);
+                    if (!err && [edit matches] && [SKEditObject(added, @"displayName") isEqual:name] &&
+                        added == SpliceKit_uniqueNewMarker(before, target)) return;
+                }
+                entry[@"warning"] = err.localizedDescription ?: @"Marker added, name could not be confirmed";
+            });
+            if (failure && !entry[@"error"] && !entry[@"warning"])
+                entry[@"warning"] = failure.localizedDescription ?: @"Final Cut Pro did not confirm the marker";
         } @catch (NSException *e) {
             entry[[entry[@"success"] boolValue] ? @"warning" : @"error"] = e.reason ?: @"Unconfirmed marker operation";
         }
-        break;
+        if (entry[@"error"] || entry[@"warning"]) break;
     }
     NSMutableDictionary *result = [SKBatchSummary(results, markers.count, @"ok") mutableCopy];
     [result addEntriesFromDictionary:@{@"count":@(markers.count), @"applied":@(applied), @"markers":results}];

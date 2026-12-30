@@ -1,6 +1,7 @@
 // Included by the standalone native bridge harness. Model effective ranges,
 // object identity and selection independently of action dispatch.
 static NSURL *timelineMedia;
+static NSSet *fixtureClipMarkers(id clip);
 @interface FixtureAnchoredClip : TestClip
 @property double left, length, trim;
 @property BOOL retimed, reversed;
@@ -23,6 +24,13 @@ static NSURL *timelineMedia;
     // Whole ticks, like the effective range, so fractional blades are not truncated.
     return CMTimeRangeMake(CMTimeMake(llround((100 + self.trim) * 24000), 24000), CMTimeMake(llround(self.length * 24000), 24000));
 }
+// A clip's own time starts at its trimmed media timecode, not at zero.
+- (CMTime)localOffset { return CMTimeMake(llround((100 + self.trim - self.left) * 24000), 24000); }
+- (CMTimeRange)containerToLocalTimeRange:(CMTimeRange)range container:(id)primary {
+    if (!primary || self.invalidTime) return kCMTimeRangeInvalid;
+    return CMTimeRangeMake(CMTimeAdd(range.start, [self localOffset]), range.duration);
+}
+- (NSSet *)markerAnchoredItems { return fixtureClipMarkers(self); }
 @end
 
 static FixtureAnchoredClip *piece(double left, double length, double trim) {
@@ -35,14 +43,32 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     return clip;
 }
 
-@interface FixtureMarker : NSObject
+@interface FFAnchoredTimeMarker : NSObject
+@end
+@implementation FFAnchoredTimeMarker
+@end
+
+@interface FixtureMarker : FFAnchoredTimeMarker
 @property (strong) id anchoredObject;
 @property (copy) NSString *displayName;
+@property CMTimeRange local;
+@property BOOL todo, chapter, completed;
 @end
-@implementation FixtureMarker @end
+@implementation FixtureMarker
+- (CMTimeRange)clippedRangeInContainerSpace:(id)primary {
+    return CMTimeRangeMake(CMTimeSubtract(self.local.start, [self.anchoredObject localOffset]), self.local.duration);
+}
+@end
+
+// The marker's primary storyline time, as Final Cut Pro would draw it.
+static double markerSeconds(FixtureMarker *marker) {
+    return CMTimeGetSeconds([marker clippedRangeInContainerSpace:timeline].start);
+}
 
 @interface FixtureTimeline : TestTimeline
-@property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename;
+@property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename, misplaceMarker, failAction;
+@property NSUInteger openActions, undoSteps;
+@property (strong) id module;
 @property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall, mismatchSplit, expireSplit;
 @property (strong) SKTimelineRequest *bladeRequest;
 @property int32_t fps;
@@ -66,6 +92,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     if (self.ignoreRestore && self.blades && items.firstObject == self.clips.lastObject) return;
     [super setSelectedItems:items];
 }
+- (id)timelineModule { return self.module ?: self; }
 - (id)sequence { return self.otherSequence ?: self; }
 - (CMTime)duration { return CMTimeMake(60, 1); }
 - (NSArray *)tracksWithMediaType:(NSString *)type { return self.audioTracks == 1 ? @[@1] : @[@1, @2]; }
@@ -144,26 +171,59 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     for (FixtureAnchoredClip *c in self.clips)
         if (t >= c.left && t < c.left + c.length) self.selectedItems = @[c];
 }
+- (BOOL)performActionWithName:(NSString *)name error:(NSError **)error usingBlock:(void (^)(id))block {
+    self.openActions++;
+    block(self);
+    self.openActions--;
+    self.undoSteps++;
+    if (self.failAction && error) *error = [NSError errorWithDomain:@"fixture" code:1 userInfo:nil];
+    return !self.failAction;
+}
 - (BOOL)actionAddMarkerToAnchoredObject:(id)target isToDo:(BOOL)todo isChapter:(BOOL)chapter
                               withRange:(SpliceKit_CMTimeRange)range error:(NSError **)error {
+    if (!self.openActions) self.undoSteps++;
     [self.targets addObject:target];
     FixtureMarker *m = [FixtureMarker new];
     m.anchoredObject = target;
+    m.todo = todo;
+    m.chapter = chapter;
+    m.local = CMTimeRangeMake(CMTimeMake(range.start.value + (self.misplaceMarker ? range.start.timescale : 0),
+        range.start.timescale), CMTimeMake(range.duration.value, range.duration.timescale));
     if (!self.delayMarker) [self.markers insertObject:m atIndex:0];
     if (self.loseMarkerReceiptOnCall == self.targets.count)
         [NSException raise:@"fixture" format:@"marker acknowledgement lost"];
     self.lastRange = range;
     return YES;
 }
-- (NSArray *)markersInTimeRange:(SpliceKit_CMTimeRange)range {
-    if (self.nilBaseline && self.reads++ == 0) return nil;
-    return self.markers;
-}
 - (void)actionChangeMarkerDisplayName:(NSString *)name marker:(id)marker error:(NSError **)error {
+    if (!self.openActions) self.undoSteps++;
     self.renamed = marker;
     if (!self.ignoreRename) [marker setDisplayName:name];
 }
+- (void)actionMarkMarkerAsCompleted:(BOOL)completed marker:(id)marker error:(NSError **)error {
+    [marker setCompleted:completed];
+}
+- (void)actionChangeMarkerTypeToChapter:(id)marker error:(NSError **)error { [marker setChapter:YES]; }
+- (void)actionRemoveMarker:(id)marker error:(NSError **)error { [self.markers removeObjectIdenticalTo:marker]; }
 @end
+
+// The other fixtures use one object as both timeline module and sequence. In
+// Final Cut Pro only the sequence has the marker commands.
+@interface FixtureModule : NSObject
+@property (weak) FixtureTimeline *host;
+@end
+@implementation FixtureModule
+- (id)sequence { return self.host; }
+- (SpliceKit_CMTime)playheadTime { return self.host.playhead; }
+- (NSArray *)selectedItems { return self.host.selectedItems; }
+@end
+
+static NSSet *fixtureClipMarkers(id clip) {
+    FixtureTimeline *host = (id)timeline;
+    if (host.nilBaseline && host.reads++ == 0) return (id)NSNull.null;
+    return [NSSet setWithArray:[host.markers filteredArrayUsingPredicate:
+        [NSPredicate predicateWithFormat:@"anchoredObject == %@", clip]]];
+}
 
 @interface FixtureEdit : SpliceKitEditSession @end
 @implementation FixtureEdit
@@ -293,7 +353,7 @@ static void checkSceneEdits(void) {
           [excluded[@"applied"] isEqual:@0] && !host.targets.count);
     NSDictionary *marked = SpliceKit_applyScenes(edit, revision, row, changes, @"markers");
     CHECK([marked[@"applied"] isEqual:@1] && host.targets.firstObject == host.clips.lastObject);
-    CHECK(SpliceKit_secondsFromTime(host.lastRange.start) == 7);
+    CHECK(markerSeconds(host.markers.firstObject) == 7);
     NSDictionary *cut = SpliceKit_applyScenes(edit, revision, row, changes, @"blade");
     CHECK([cut[@"applied"] isEqual:@1] && [cut[@"excludedCount"] isEqual:@2] && [host.splits isEqual:@[@7]]);
     CHECK(!SpliceKit_sceneTarget(edit, timelineMedia.path));
@@ -345,6 +405,65 @@ static void checkSceneEdits(void) {
     puts("PASS source, trim, threshold zero, excluded scenes, nonzero origin and guarded offsets");
 }
 
+// First clip, later clip and a trimmed clip, with the project at 0 and at 01:00:00:00.
+static void checkMarkerPlacement(void) {
+    for (NSNumber *origin in @[@0, @3600]) {
+        double start = origin.doubleValue;
+        FixtureTimeline *host = editFixture();
+        host.clips = @[piece(start, 6, 0), piece(start + 6, 6, 0), piece(start + 12, 6, 20)];
+        FixtureModule *module = [FixtureModule new];
+        module.host = host;
+        host.module = module;
+        NSArray *markers = @[@{@"time":@1, @"name":@"one"}, @{@"time":@7, @"name":@"two", @"kind":@"todo"},
+                             @{@"time":@13, @"name":@"three", @"kind":@"chapter"}];
+        NSDictionary *result = SpliceKit_handleBatchAddMarkers(@{@"markers":markers});
+        CHECK([result[@"status"] isEqual:@"ok"] && [result[@"applied"] isEqual:@3] && host.undoSteps == 3);
+        for (NSUInteger i = 0; i < 3; i++) {
+            FixtureMarker *marker = host.markers[2 - i];
+            CHECK(marker.anchoredObject == host.clips[i] && [marker.displayName isEqual:markers[i][@"name"]]);
+            CHECK(markerSeconds(marker) == start + [markers[i][@"time"] doubleValue]);
+            CHECK(marker.todo == (i == 1) && marker.chapter == (i == 2));
+        }
+        host.playhead = (SpliceKit_CMTime){(int64_t)start + 14, 1, 1, 0};
+        CHECK([SpliceKit_handleTimelineAction(@{@"action":@"addTodoMarker"})[@"status"] isEqual:@"ok"]);
+        FixtureMarker *todo = host.markers.firstObject;
+        CHECK(todo.todo && todo.anchoredObject == host.clips.lastObject && markerSeconds(todo) == start + 14);
+        NSString *handle = SpliceKit_storeHandle(todo);
+        // A clip must never reach these commands, whether selected or passed.
+        for (NSString *name in @[@"changeMarkerType", @"changeMarkerName", @"markMarkerCompleted", @"removeMarker"]) {
+            NSUInteger steps = host.undoSteps;
+            for (NSString *target in @[@"", SpliceKit_storeHandle(host.clips[0]), @"obj_missing"]) {
+                NSMutableDictionary *params = [@{@"action":name, @"name":@"clip", @"type":@"chapter"} mutableCopy];
+                if (target.length) params[@"marker"] = target;
+                CHECK([SpliceKit_handleDirectTimelineAction(params)[@"error"] containsString:@"marker"]);
+            }
+            CHECK(host.undoSteps == steps && host.markers.count == 4);
+        }
+        for (NSDictionary *step in @[@{@"action":@"changeMarkerName", @"name":@"renamed"},
+                                     @{@"action":@"markMarkerCompleted", @"completed":@YES},
+                                     @{@"action":@"changeMarkerType", @"type":@"chapter"}, @{@"action":@"removeMarker"}]) {
+            NSMutableDictionary *params = [step mutableCopy];
+            params[@"marker"] = handle;
+            CHECK([SpliceKit_handleDirectTimelineAction(params)[@"status"] isEqual:@"ok"]);
+        }
+        CHECK([todo.displayName isEqual:@"renamed"] && todo.completed && todo.chapter && host.markers.count == 3);
+
+        host.misplaceMarker = YES;
+        result = SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]});
+        CHECK([result[@"status"] isEqual:@"partial"] && [result[@"lastError"] containsString:@"landed at"]);
+        CHECK([SpliceKit_handleTimelineAction(@{@"action":@"addTodoMarker"})[@"error"] containsString:@"landed at"]);
+        host.misplaceMarker = NO;
+        host.failAction = YES;
+        CHECK([SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]})[@"status"] isEqual:@"partial"]);
+        host.failAction = NO;
+        NSUInteger added = host.targets.count;
+        [host.clips.firstObject setInvalidTime:YES];
+        CHECK([SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]})[@"status"] isEqual:@"error"]);
+        CHECK(host.targets.count == added);
+    }
+    puts("PASS markers land in clip time, keep their names, undo once and report a misplaced or unconvertible time");
+}
+
 static void checkTimedEdits(void) {
     checkTranscriptEdits();
     checkSceneEdits();
@@ -357,7 +476,8 @@ static void checkTimedEdits(void) {
     NSArray *markers = @[@{@"time":@3, @"name":@"incoming"}, @{@"time":@6}, @{@"time":@0}];
     NSDictionary *result = SpliceKit_handleBatchAddMarkers(@{@"markers":markers});
     CHECK([result[@"applied"] isEqual:@1] && [host.targets isEqual:@[host.clips.lastObject]]);
-    CHECK(host.lastRange.start.value == 3603 * 24 && host.lastRange.duration.value == 1);
+    CHECK(markerSeconds(host.markers.firstObject) == 3603);
+    CHECK(SpliceKit_secondsFromTime(host.lastRange.start) == 103 && host.lastRange.duration.value == 1);
     CHECK(host.renamed == host.markers.firstObject && [old.displayName isEqual:@"protected"]);
     CHECK([result[@"status"] isEqual:@"partial"] && [result[@"completedIndices"] isEqual:@[@0]]);
     CHECK([result[@"failedIndex"] isEqual:@1] && [result[@"skippedIndices"] isEqual:@[@2]]);
@@ -372,6 +492,7 @@ static void checkTimedEdits(void) {
         CHECK(host.renamed != old && [old.displayName isEqual:@"protected"]);
     }
     puts("PASS incoming marker, project offset, nil and delayed lists, ignored rename and partial indices");
+    checkMarkerPlacement();
 
     host = editFixture();
     for (id bad in @[NSNull.null, @"no", @YES, @(-1), @(NAN), @(DBL_MAX)]) {

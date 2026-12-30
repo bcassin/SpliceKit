@@ -282,10 +282,6 @@ static BOOL (^xmlWriter)(NSURL *);
     self.lastRange = range;
     return YES;
 }
-- (NSArray *)markersInTimeRange:(SpliceKit_CMTimeRange)range { return self.markers; }
-- (void)actionChangeMarkerDisplayName:(NSString *)name marker:(id)marker error:(NSError **)error {
-    self.renamed = marker;
-}
 @end
 
 static TestTimeline *timeline;
