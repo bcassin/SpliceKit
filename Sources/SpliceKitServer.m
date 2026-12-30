@@ -1224,6 +1224,7 @@ static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session,
     SpliceKit_installEffectDragSwizzlesNow();
     NSInteger limit = [params[@"limit"] integerValue] ?: 200;
     BOOL includeNested = [params[@"include_nested"] boolValue];
+    BOOL selectedOnly = [params[@"selectedOnly"] boolValue];
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -1326,16 +1327,38 @@ static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session,
                     NSArray *arr = (NSArray *)items;
                     state[@"itemCount"] = @(arr.count);
                     NSMutableArray *itemList = [NSMutableArray array];
-                    NSInteger count = MIN((NSInteger)arr.count, limit);
+                    NSArray *rows = arr;
+                    NSIndexSet *picked = nil;
+                    if (selectedOnly) {
+                        // Every selected clip, however long the storyline is. Connected
+                        // clips are not in the storyline, so they follow without an index.
+                        picked = [arr indexesOfObjectsPassingTest:^BOOL(id item, NSUInteger i, BOOL *stop) {
+                            return [selectedSet containsObject:item];
+                        }];
+                        NSMutableSet *connected = [selectedSet mutableCopy];
+                        rows = [arr objectsAtIndexes:picked];
+                        [connected minusSet:[NSSet setWithArray:rows]];
+                        Class marker = NSClassFromString(@"FFAnchoredTimeMarker");
+                        rows = [rows arrayByAddingObjectsFromArray:[connected.allObjects filteredArrayUsingPredicate:
+                            [NSPredicate predicateWithBlock:^BOOL(id item, NSDictionary *bindings) {
+                                return !marker || ![item isKindOfClass:marker];
+                            }]]];
+                    }
+                    NSInteger count = selectedOnly ? (NSInteger)rows.count : MIN((NSInteger)arr.count, limit);
+                    NSUInteger pickedIndex = picked.firstIndex;
 
                     // Check if container supports effectiveRangeOfObject: for absolute positions
                     SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
                     BOOL canGetRange = primaryObj && [primaryObj respondsToSelector:erSel];
 
                     for (NSInteger i = 0; i < count; i++) {
-                        id item = arr[i];
+                        id item = rows[i];
                         NSMutableDictionary *info = [NSMutableDictionary dictionary];
-                        info[@"index"] = @(i);
+                        if (!selectedOnly) info[@"index"] = @(i);
+                        else if (pickedIndex != NSNotFound) {
+                            info[@"index"] = @(pickedIndex);
+                            pickedIndex = [picked indexGreaterThanIndex:pickedIndex];
+                        }
                         info[@"class"] = NSStringFromClass([item class]);
 
                         if ([item respondsToSelector:@selector(displayName)]) {
@@ -1451,14 +1474,12 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
     return SpliceKit_timelineGetDetailedState(SpliceKit_localMixerSession(), params);
 }
 
-// The selected rows of getDetailedState, so the two can never disagree.
+// Rows like getDetailedState's, for every selected clip including connected ones.
 static NSDictionary *SpliceKit_timelineGetSelectedClips(SKMixerSession *session) {
-    NSDictionary *state = SpliceKit_timelineGetDetailedState(session, @{@"limit":@10000});
+    NSDictionary *state = SpliceKit_timelineGetDetailedState(session, @{@"selectedOnly":@YES});
     if (!state || state[@"error"]) return state;
-    NSArray *selected = [state[@"items"] filteredArrayUsingPredicate:
-        [NSPredicate predicateWithBlock:^BOOL(NSDictionary *item, NSDictionary *bindings) {
-            return [item[@"selected"] boolValue];
-        }]] ?: @[];
+    if (!state[@"selectedCount"]) return @{@"error": @"Cannot read the timeline selection"};
+    NSArray *selected = state[@"items"] ?: @[];
     return @{@"selectedCount":@(selected.count), @"items":selected};
 }
 

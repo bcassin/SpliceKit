@@ -552,7 +552,23 @@ static void checkSelectedClips(void) {
     CHECK([selected()[@"selectedCount"] isEqual:@1] && [selected()[@"items"][0][@"index"] isEqual:@1]);
     host.selectedItems = @[];
     CHECK([selected()[@"selectedCount"] isEqual:@0] && [selected()[@"items"] isEqual:@[]]);
-    puts("PASS selected clips match the detailed timeline state");
+    // A connected clip is not in the storyline and a marker is not a clip.
+    FixtureAnchoredClip *title = piece(1, 2, 0);
+    host.selectedItems = @[title, [FFAnchoredTimeMarker new], host.clips.lastObject];
+    NSArray *items = selected()[@"items"];
+    CHECK(items.count == 2 && [items[0][@"index"] isEqual:@(host.clips.count - 1)] && !items[1][@"index"]);
+    CHECK(SpliceKit_resolveHandle(items[1][@"handle"]) == title && [items[1][@"selected"] isEqual:@YES]);
+    // Far past any page size, with every handle still valid.
+    NSMutableArray *many = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 10050; i++) [many addObject:piece(i, 1, 0)];
+    host.clips = many;
+    host.selectedItems = @[many.firstObject, many.lastObject];
+    items = selected()[@"items"];
+    CHECK(items.count == 2 && [items[1][@"index"] isEqual:@10049]);
+    CHECK(SpliceKit_resolveHandle(items[0][@"handle"]) == many.firstObject);
+    host.missing = @"selectedItems:includeItemBeforePlayheadIfLast:";
+    CHECK(!selected() && SpliceKit_handleRequest(@{@"method":@"timeline.getSelectedClips"})[@"error"]);
+    puts("PASS selected clips include connected clips and the end of a long storyline");
 }
 
 // The pointer rests over another storyline clip, then over a connected clip.
