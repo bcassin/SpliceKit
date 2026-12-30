@@ -20707,6 +20707,21 @@ static NSArray *SpliceKit_safeSubviews(NSView *view) {
     }
 }
 
+// Paste Attributes and Remove Attributes use plain switch buttons. Their class
+// is not a checkbox class, and only parent rows allow a mixed state, and only
+// while mixed. NSButtonCell has no public getter for the type setButtonType: set.
+static BOOL SpliceKit_isCheckbox(NSButton *button) {
+    if ([button isKindOfClass:NSPopUpButton.class]) return NO;
+    if ([button.className containsString:@"Checkbox"] || button.allowsMixedState) return YES;
+    SEL type = NSSelectorFromString(@"_buttonType");
+    return [button.cell respondsToSelector:type] &&
+           ((NSUInteger (*)(id, SEL))objc_msgSend)(button.cell, type) == NSButtonTypeSwitch;
+}
+
+static NSString *SpliceKit_checkboxState(NSButton *button) {
+    return button.state == NSControlStateValueOn ? @"on" : button.state == NSControlStateValueMixed ? @"mixed" : @"off";
+}
+
 // Return the actual controls in the same traversal as their descriptions.
 // dialog.click and dialog.popup must use the indices reported by dialog.detect.
 static void SpliceKit_collectUIElements(NSView *view, NSMutableArray *buttons,
@@ -20727,11 +20742,11 @@ static void SpliceKit_collectUIElements(NSView *view, NSMutableArray *buttons,
             NSButton *btn = (NSButton *)subview;
             NSString *title = [btn title] ?: @"";
             NSInteger bezelStyle = [btn bezelStyle];
-            BOOL isCheckbox = ([[btn className] containsString:@"Checkbox"] || [btn allowsMixedState]);
-            if (isCheckbox) {
+            if (SpliceKit_isCheckbox(btn)) {
                 [checkboxes addObject:@{
                     @"title": title,
                     @"checked": @([btn state] == NSControlStateValueOn),
+                    @"state": SpliceKit_checkboxState(btn),
                     @"enabled": @([btn isEnabled]),
                     @"tag": @([btn tag])
                 }];
@@ -21134,6 +21149,40 @@ static NSDictionary *SpliceKit_handleDialogFill(NSDictionary *params) {
     return result ?: @{@"error": @"Dialog fill failed"};
 }
 
+static void SpliceKit_collectCheckboxes(NSView *view, NSMutableArray<NSButton *> *boxes, int depth) {
+    if (!view || depth > 15) return; // Same limit as dialog.detect.
+    for (NSView *subview in SpliceKit_safeSubviews(view)) {
+        if ([subview isKindOfClass:NSButton.class] && SpliceKit_isCheckbox((NSButton *)subview))
+            [boxes addObject:(NSButton *)subview];
+        SpliceKit_collectCheckboxes(subview, boxes, depth + 1);
+    }
+}
+
+// Click instead of setting the state, so the dialog's own action runs. An exact
+// title wins: "Transform" must not match "360° Transform".
+static NSDictionary *SpliceKit_setCheckbox(NSView *root, NSString *title, NSNumber *checked) {
+    NSMutableArray<NSButton *> *boxes = [NSMutableArray array];
+    SpliceKit_collectCheckboxes(root, boxes, 0);
+    NSButton *box = nil;
+    for (NSButton *candidate in boxes) {
+        if ([candidate.title caseInsensitiveCompare:title] == NSOrderedSame) { box = candidate; break; }
+        if (!box && [candidate.title localizedCaseInsensitiveContainsString:title]) box = candidate;
+    }
+    if (!box) return @{@"error": [NSString stringWithFormat:@"Checkbox '%@' not found", title]};
+    if (!box.enabled) return @{@"error": [NSString stringWithFormat:@"Checkbox '%@' is disabled", box.title]};
+    if (checked) {
+        NSControlStateValue want = checked.boolValue ? NSControlStateValueOn : NSControlStateValueOff;
+        // A mixed box can pass through two other states first.
+        for (int i = 0; i < 3 && box.state != want; i++) [box performClick:nil];
+        if (box.state != want)
+            return @{@"error": [NSString stringWithFormat:@"Checkbox '%@' did not change", box.title]};
+    } else {
+        [box performClick:nil];
+    }
+    return @{@"status": @"ok", @"checkbox": box.title, @"checked": @(box.state == NSControlStateValueOn),
+             @"state": SpliceKit_checkboxState(box)};
+}
+
 static NSDictionary *SpliceKit_handleDialogCheckbox(NSDictionary *params) {
     NSString *checkboxTitle = params[@"checkbox"];
     NSNumber *checked = params[@"checked"]; // YES/NO
@@ -21151,41 +21200,7 @@ static NSDictionary *SpliceKit_handleDialogCheckbox(NSDictionary *params) {
             }
             if (!dialogWindow) { result = @{@"error": @"No dialog found"}; return; }
 
-            __block NSButton *targetCB = nil;
-            __block void (^findCB)(NSView *);
-            __weak void (^weakCB)(NSView *);
-            weakCB = findCB = ^(NSView *view) {
-                if (!view) return;
-                NSArray *subs = SpliceKit_safeSubviews(view);
-                if (!subs) return;
-                for (NSView *subview in subs) {
-                    if (!subview) continue;
-                    if ([subview isKindOfClass:[NSButton class]]) {
-                        NSButton *btn = (NSButton *)subview;
-                        if (([[btn className] containsString:@"Checkbox"] || [btn allowsMixedState]) &&
-                            [[btn title] localizedCaseInsensitiveContainsString:checkboxTitle]) {
-                            targetCB = btn;
-                            return;
-                        }
-                    }
-                    if (!targetCB) weakCB(subview);
-                }
-            };
-            findCB([dialogWindow contentView]);
-
-            if (!targetCB) {
-                result = @{@"error": [NSString stringWithFormat:@"Checkbox '%@' not found", checkboxTitle]};
-                return;
-            }
-
-            if (checked) {
-                [targetCB setState:[checked boolValue] ? NSControlStateValueOn : NSControlStateValueOff];
-            } else {
-                // Toggle
-                [targetCB performClick:nil];
-            }
-            result = @{@"status": @"ok", @"checkbox": [targetCB title],
-                      @"checked": @([targetCB state] == NSControlStateValueOn)};
+            result = SpliceKit_setCheckbox(dialogWindow.contentView, checkboxTitle, checked);
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
